@@ -136,9 +136,13 @@ export type BudgetSummary = {
   status: BudgetStatus;
 };
 
-export interface SafeMaterial extends Omit<Material, "unitCost" | "totalCost"> {
+export interface SafeMaterial extends Omit<
+  Material,
+  "unitCost" | "totalCost" | "allowanceAmount"
+> {
   unitCost: string;
   totalCost: string;
+  allowanceAmount: string | null;
 }
 
 export interface SafeTradie extends Omit<Tradie, "lastQuotedPrice" | "rating"> {

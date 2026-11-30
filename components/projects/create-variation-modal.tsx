@@ -87,6 +87,13 @@ export type CreateVariationModalProps = {
   onSuccess?: () => void;
   /** Opened from an activity's row: start on that activity. */
   initialMilestoneId?: string | null;
+  /**
+   * Opened from an allowance difference on the Financials tab: the reason to
+   * start with, and how far the activity's price moves. Both stay editable;
+   * nothing is raised until the office sends it.
+   */
+  initialReason?: string;
+  initialPriceChangeCents?: number;
 };
 
 /**
@@ -114,6 +121,8 @@ function VariationWizard({
   onOpenChange,
   onSuccess,
   initialMilestoneId,
+  initialReason,
+  initialPriceChangeCents,
 }: CreateVariationModalProps) {
   const options = useQuery({
     queryKey: ["variation-options", projectId],
@@ -130,7 +139,7 @@ function VariationWizard({
   const [milestoneId, setMilestoneId] = useState(initialMilestoneId ?? "");
   const [newPrice, setNewPrice] = useState("");
   const [promotional, setPromotional] = useState(false);
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useState(initialReason ?? "");
   const [raisedDate, setRaisedDate] = useState(() => sydneyToday());
   const [preview, setPreview] = useState<Preview | null>(null);
   const [recipients, setRecipients] = useState<ReadonlySet<string> | null>(
@@ -148,6 +157,14 @@ function VariationWizard({
   const activity = options.data?.activities.find(
     (option) => option.id === milestoneId,
   );
+  // The suggested new price, once the activity's current price is known.
+  const [pricePrefilled, setPricePrefilled] = useState(false);
+  if (!pricePrefilled && initialPriceChangeCents !== undefined && activity) {
+    setPricePrefilled(true);
+    setNewPrice(
+      ((activity.currentPriceCents + initialPriceChangeCents) / 100).toFixed(2),
+    );
+  }
   const newPriceCents = cents(newPrice);
   const kind = promotional ? "PROMOTIONAL" : "CHARGEABLE";
   const charge =

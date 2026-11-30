@@ -1120,3 +1120,84 @@ ${invoiceRows}
     }),
   };
 }
+
+export type AllowanceCheckEmailInput = {
+  readonly tradieName: string;
+  readonly projectName: string;
+  readonly trade: string;
+  readonly itemName: string;
+  readonly allowanceLabel: string;
+  /** The contract allowance and the actual, in the allowance's tax basis. */
+  readonly allowanceCents: number;
+  readonly actualCents: number;
+  readonly taxBasisLabel: string;
+  readonly siteManager: SiteManager;
+  readonly reference?: string | null;
+};
+
+export function allowanceCheckSubject(input: {
+  readonly projectName: string;
+  readonly itemName: string;
+}): string {
+  return `Please confirm an amount – ${input.projectName} | ${input.itemName}`;
+}
+
+/**
+ * Ask a tradie to confirm what an item supplied under their package actually
+ * cost, because it differs from the prime cost or provisional sum the
+ * contract allowed. A question, never a claim: nothing is varied until the
+ * office raises a variation itself.
+ */
+export function generateAllowanceCheckEmail(input: AllowanceCheckEmailInput): {
+  subject: string;
+  html: string;
+} {
+  const subject = subjectWithTradieRef(
+    allowanceCheckSubject(input),
+    input.reference,
+  );
+  const project = escapeHtml(input.projectName);
+  const item = escapeHtml(input.itemName);
+  const differenceCents = input.actualCents - input.allowanceCents;
+  return {
+    subject,
+    html: renderTradieEmail({
+      action: oneLine(`Please reply to this email to confirm the amount for this
+        item, or send the supplier's invoice or quote that shows it. If the amount
+        is not right, tell us the correct figure.`),
+      closing: oneLine(`If you have any questions about this, please contact the
+        assigned site manager.`),
+      heading: "Please Confirm an Amount",
+      intro: [
+        paragraph(`Dear ${escapeHtml(input.tradieName)},`),
+        paragraph(
+          oneLine(`We are reconciling the ${escapeHtml(input.allowanceLabel)}
+          for ${item} on ${project}. The amount we have for it differs from the
+          allowance, so before we take it further we would like you to confirm it.`),
+          true,
+        ),
+      ].join("\n"),
+      reference: input.reference,
+      rows: [
+        { label: "Project", value: project },
+        { label: "Trade", value: escapeHtml(input.trade) },
+        { label: "Item", value: item },
+        {
+          label: "Allowance",
+          value: `${moneyHtml(input.allowanceCents)} ${escapeHtml(input.taxBasisLabel)}`,
+        },
+        {
+          label: "Amount we have",
+          value: `${moneyHtml(input.actualCents)} ${escapeHtml(input.taxBasisLabel)}`,
+        },
+        {
+          label: "Difference",
+          value: `<strong>${moneyHtml(Math.abs(differenceCents))} ${differenceCents > 0 ? "over" : "under"} the allowance</strong>`,
+        },
+      ],
+      sections: "",
+      siteManager: input.siteManager,
+      subject,
+    }),
+  };
+}

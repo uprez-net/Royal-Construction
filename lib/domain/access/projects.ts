@@ -208,6 +208,28 @@ export async function authorizeProject(
   return project;
 }
 
+/**
+ * Assert this caller may read and change a project's financials -- its cash
+ * forecast, commitments, bills and materials costs -- and return the project.
+ *
+ * `canSeeProjectFinancials` first, before any read, so a forged request from
+ * a site manager learns nothing, not even whether the project exists; then the
+ * project itself, so every financial record is resolved through a project the
+ * caller may reach rather than one named by the browser.
+ */
+export async function authorizeProjectFinancials(
+  principal: DomainPrincipal,
+  projectId: string,
+  db: DomainDb,
+): Promise<AuthorizedProject> {
+  if (!canSeeProjectFinancials(principal)) {
+    throw new DomainAuthorizationError(
+      "Project financials are only available to the office.",
+    );
+  }
+  return authorizeProject(principal, projectId, db);
+}
+
 /** Assert this caller may record site work on this project, and return it. */
 export async function authorizeProjectRecording(
   principal: DomainPrincipal,

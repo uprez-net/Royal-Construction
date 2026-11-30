@@ -670,20 +670,20 @@ model Project {
   createdAt DateTime      @default(now())
   updatedAt DateTime      @updatedAt
 
-  customer            Customer              @relation("CustomerProjects", fields: [customerId], references: [id])
+  customer            Customer                  @relation("CustomerProjects", fields: [customerId], references: [id])
   customers           ProjectCustomer[]
-  siteManager         User?                 @relation("SiteManagerProjects", fields: [siteManagerId], references: [id])
-  Lead                Lead                  @relation("LeadProject", fields: [leadId], references: [id], onDelete: Cascade)
+  siteManager         User?                     @relation("SiteManagerProjects", fields: [siteManagerId], references: [id])
+  Lead                Lead                      @relation("LeadProject", fields: [leadId], references: [id], onDelete: Cascade)
   milestones          Milestone[]
   siteUpdates         SiteUpdate[]
   variations          Variation[]
   tradieSchedules     TradieSchedule[]
-  files               File[]                @relation("ProjectFiles")
+  files               File[]                    @relation("ProjectFiles")
   activityLogs        ActivityLog[]
   tradieActivityLogs  TradieActivityLog[]
   materials           Material[]
-  tradies             Tradie[]              @relation("ProjectTradies")
-  certifierEngagement CertifierEngagement?  @relation("ProjectCertifierEngagement")
+  tradies             Tradie[]                  @relation("ProjectTradies")
+  certifierEngagement CertifierEngagement?      @relation("ProjectCertifierEngagement")
   invoices            Invoice[]
   tradieRequests      TradieRequest[]
   tradieQuotes        TradieQuote[]
@@ -694,6 +694,13 @@ model Project {
   checklists          ProjectChecklist[]
   tradieEmails        TradieEmail[]
   calls               Call[]
+  financialSettings   ProjectFinancialSettings?
+  commitments         ProjectCommitment[]
+  commitmentChanges   CommitmentChange[]
+  plannedPayments     PlannedPayment[]
+  commitmentBills     CommitmentBill[]
+  clientReceipts      ClientReceipt[]
+  financialAudit      FinancialAuditEvent[]
 
   @@index([name])
   @@index([customerId])
@@ -750,6 +757,7 @@ model Milestone {
   /// the build sequence -- the activity keeps its own snapshot either way.
   templateId             String?
   requiredTradeTypes     TradeType[]     @relation("MilestoneRequiredTrades")
+  materials              Material[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -794,6 +802,14 @@ model MilestoneTemplate {
   @@index([parentId])
 }
 
+/// A material on a project, from the moment it is chosen to the day it is
+/// installed. PENDING is "Selected" on the Financials tab.
+///
+/// Its cost is owned by exactly one commitment (lib/domain/project-finance):
+/// a supplier order the office pays directly, or a trade package whose price
+/// already includes it. A material inside a trade price never makes a second
+/// cash line; `commitmentId` pointing at the trade package is how that is
+/// known.
 model Material {
   id             String         @id @default(uuid())
   projectId      String
@@ -802,15 +818,41 @@ model Material {
   specifications String?
   quantity       Int
   unitCost       Decimal        @db.Decimal(10, 2)
+  /// Ex GST. The item's own cost; the cash comes from its commitment.
   totalCost      Decimal        @db.Decimal(12, 2)
   status         MaterialStatus @default(PENDING)
+
+  /// The activity it is for: a tag for reporting, never a cash date.
+  milestoneId          String?
+  /// The commitment that owns its cost: a supplier order, or the trade package
+  /// it is supplied under. Null while it is only selected.
+  commitmentId         String?
+  expectedDeliveryDate DateTime?
+  orderedAt            DateTime?
+  deliveredAt          DateTime?
+  installedAt          DateTime?
+  /// Prime cost or provisional sum: what the contract allowed for it.
+  allowanceType        AllowanceType?
+  allowanceAmount      Decimal?       @db.Decimal(12, 2)
+  allowanceTaxBasis    TaxBasis?
+  /// Someone confirmed that a supplier order for this item is not also inside
+  /// the trade price of its activity (the double-count check).
+  ownershipConfirmedAt DateTime?
+  ownershipConfirmedBy String?
+  /// The variation raised from its allowance difference, when one was.
+  variationId          String?
+  /// Stale-write guard: every edit names the version it read.
+  version              Int            @default(0)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project    Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  milestone  Milestone?         @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  commitment ProjectCommitment? @relation(fields: [commitmentId], references: [id], onDelete: SetNull)
 
   @@index([projectId])
+  @@index([commitmentId])
 }
 
 model Tradie {
@@ -855,6 +897,7 @@ model Tradie {
   invoices          TradieInvoice[]
   emailedInvoices   TradieInvoiceInbox[]
   emails            TradieEmail[]
+  commitments       ProjectCommitment[]
 
   complianceOutreaches ComplianceOutreach[] @relation("TradieComplianceOutreaches")
   checklistIssues      ChecklistIssue[]     @relation("ChecklistIssueTradie")
@@ -4733,10 +4776,15 @@ model TradieInvoice {
   reference     String?
   currencyCode  String  @default("AUD")
 
-  subTotal   Decimal @db.Decimal(12, 2)
-  totalTax   Decimal @db.Decimal(12, 2)
-  total      Decimal @db.Decimal(12, 2)
-  amountPaid Decimal @default(0) @db.Decimal(12, 2)
+  subTotal         Decimal   @db.Decimal(12, 2)
+  totalTax         Decimal   @db.Decimal(12, 2)
+  total            Decimal   @db.Decimal(12, 2)
+  amountPaid       Decimal   @default(0) @db.Decimal(12, 2)
+  /// When `amountPaid` was paid: typed by the office for a manual bill, or
+  /// Xero's fully-paid date for a mirrored one. Separate from the due date,
+  /// because the cash forecast moves a bill from due to paid on this day.
+  paidAt           DateTime?
+  paymentReference String?
 
   issuedDate DateTime
   dueDate    DateTime?
@@ -4780,8 +4828,12 @@ enum TradieInvoiceInboxStatus {
   PENDING
   /// Recorded as a tradie invoice; `invoiceId` is that invoice.
   CONFIRMED
-  /// Not an invoice to record — a duplicate, or not this project's.
+  /// Rejected: not an invoice to record — a duplicate, wrong, or not this
+  /// project's. `reason` says which. The document and history are kept.
   DISMISSED
+  /// Set aside with a reason while something is checked. Still counts nowhere,
+  /// and can be approved or rejected later.
+  HELD
 }
 
 /// A tradie invoice that arrived by email, read off its attachment and
@@ -4816,6 +4868,18 @@ model TradieInvoiceInbox {
   subTotal      Decimal?  @db.Decimal(12, 2)
   totalTax      Decimal?  @db.Decimal(12, 2)
   total         Decimal?  @db.Decimal(12, 2)
+  /// The lines read off it: [{ description, amount, tax }], dollars ex GST.
+  lineItems     Json?
+
+  /// The values as first read, kept when the office corrects a field, so the
+  /// read and the correction both stay visible. Null until a correction.
+  extracted     Json?
+  correctedById String?
+  correctedAt   DateTime?
+  /// Why it was held or rejected.
+  reason        String?
+  /// Stale-write guard for corrections and decisions.
+  version       Int       @default(0)
 
   /// The invoice it was recorded as, once confirmed.
   invoiceId   String?   @unique
@@ -5088,4 +5152,287 @@ model ChecklistExport {
   signature ChecklistSignature? @relation(fields: [signatureId], references: [id], onDelete: SetNull)
 
   @@index([checklistId, generatedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Project financials (lib/domain/project-finance). Money is Decimal(12,2) and
+// ex GST unless a column says otherwise; the tax beside it is the tax the
+// source document carried, never a blanket rate.
+// ---------------------------------------------------------------------------
+
+enum CommitmentKind {
+  /// A tradie's package: their committed bookings in one trade on the project.
+  TRADE
+  /// An order the office places with a supplier and pays directly.
+  SUPPLIER
+  /// A cost of the job that is neither: HBCF insurance, council fees, an
+  /// engineer.
+  PROJECT_COST
+}
+
+enum SupplyMode {
+  LABOUR_ONLY
+  SUPPLY_AND_INSTALL
+  SUPPLY_ONLY
+  PROJECT_COST
+}
+
+/// Where a commitment's base amount comes from.
+enum CommitmentSource {
+  /// The tradie quotes captured when they were scheduled: the bookings decide.
+  BOOKINGS
+  /// The confirmed HBCF claim papers on the project.
+  HBCF
+  /// Typed by the office, until the in-app supplier order exists.
+  MANUAL
+}
+
+enum CommitmentChangeStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum CommitmentChangeCategory {
+  /// A change to the scope or price agreed with the tradie or supplier.
+  CHANGE
+  /// A permit paid under the tradie's package.
+  PERMIT
+  /// An extra a bill charged beyond the agreed amount.
+  EXTRA
+}
+
+enum PlannedPaymentStatus {
+  PLANNED
+  CANCELLED
+}
+
+enum CommitmentBillStatus {
+  APPROVED
+  VOIDED
+}
+
+enum AllowanceType {
+  /// Prime cost.
+  PC
+  /// Provisional sum.
+  PS
+}
+
+enum TaxBasis {
+  EX_GST
+  INC_GST
+}
+
+enum FinancialPeriod {
+  WEEKLY
+  MONTHLY
+}
+
+/// One project's financial configuration. A row exists only once someone
+/// sets something; until then every value is its default.
+model ProjectFinancialSettings {
+  projectId            String          @id
+  currencyCode         String          @default("AUD")
+  timeZone             String          @default("Australia/Sydney")
+  /// Project cash at a recorded date. Without it the cash view is net project
+  /// cash flow, and says so, rather than a bank balance.
+  openingBalance       Decimal?        @db.Decimal(12, 2)
+  openingBalanceDate   DateTime?
+  openingBalanceSource String?
+  /// How far past the as-of date the forecast looks, in weeks.
+  horizonWeeks         Int             @default(26)
+  period               FinancialPeriod @default(WEEKLY)
+  updatedById          String?
+  version              Int             @default(0)
+  updatedAt            DateTime        @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+/// The anchor a trade package, a supplier order or a project cost hangs on.
+///
+/// A TRADE commitment's base is its tradie's committed bookings in one trade
+/// (their quotes), read live; this row exists only once something is stored
+/// against it (a change, a planned payment, its supply mode), and
+/// `sourceKey` ("trade:<tradieId>:<trade>") makes that one row whichever tab
+/// the tradie was scheduled from. HBCF is the same with "hbcf". A SUPPLIER or
+/// PROJECT_COST commitment typed by the office has no source key.
+model ProjectCommitment {
+  id                   String           @id @default(uuid())
+  projectId            String
+  kind                 CommitmentKind
+  source               CommitmentSource
+  /// Unique per project when set: the derived commitment this row stores for.
+  sourceKey            String?
+  /// Null on a trade package nobody has stated yet: shown as "Not set",
+  /// never guessed.
+  supplyMode           SupplyMode?
+  tradieId             String?
+  trade                String?
+  /// Who is paid, for a commitment that is not a tradie's.
+  supplierName         String?
+  supplierEmail        String?
+  description          String
+  /// Ex GST. The amount for a MANUAL commitment; for HBCF a correction of the
+  /// amount the claim papers give, with `baseReason`. Null for TRADE.
+  baseAmount           Decimal?         @db.Decimal(12, 2)
+  baseTax              Decimal?         @db.Decimal(12, 2)
+  baseReason           String?
+  /// The quote, order or claim paper the amount came from.
+  sourceFileId         String?
+  terms                String?
+  /// A correction of what the work done is worth, with why.
+  earnedOverride       Decimal?         @db.Decimal(12, 2)
+  earnedOverrideReason String?
+  /// Optional reporting split across activities: [{ milestoneId, amount }].
+  /// Never moves the value, a bill or a cash date.
+  allocations          Json?
+  cancelledAt          DateTime?
+  createdById          String?
+  version              Int              @default(0)
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  project         Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tradie          Tradie?            @relation(fields: [tradieId], references: [id])
+  changes         CommitmentChange[]
+  plannedPayments PlannedPayment[]
+  bills           CommitmentBill[]
+  materials       Material[]
+
+  @@unique([projectId, sourceKey])
+  @@index([projectId])
+  @@index([tradieId])
+}
+
+/// A change to what a commitment is agreed at. Only APPROVED ones move it.
+model CommitmentChange {
+  id            String                   @id @default(uuid())
+  projectId     String
+  commitmentId  String
+  category      CommitmentChangeCategory @default(CHANGE)
+  /// Ex GST. Negative for a reduction.
+  amount        Decimal                  @db.Decimal(12, 2)
+  tax           Decimal                  @default(0) @db.Decimal(12, 2)
+  reason        String
+  status        CommitmentChangeStatus   @default(PENDING)
+  /// The supplier's evidence: a document URL, or the bill it came from.
+  evidenceUrl   String?
+  evidenceName  String?
+  /// The emailed bill an extra was raised from.
+  inboxId       String?
+  /// The client variation raised for it, where the client pays.
+  variationId   String?
+  effectiveDate DateTime?
+  requestedById String?
+  decidedById   String?
+  decidedAt     DateTime?
+  version       Int                      @default(0)
+  createdAt     DateTime                 @default(now())
+
+  project    Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  commitment ProjectCommitment @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+
+  @@index([commitmentId])
+  @@index([projectId])
+}
+
+/// A dated future payment on a commitment. Bills consume the plan in date
+/// order as they land, so a bill moves money from planned to billed without
+/// counting it twice.
+model PlannedPayment {
+  id           String               @id @default(uuid())
+  projectId    String
+  commitmentId String
+  /// Ex GST.
+  amount       Decimal              @db.Decimal(12, 2)
+  expectedDate DateTime
+  description  String
+  status       PlannedPaymentStatus @default(PLANNED)
+  createdById  String?
+  version      Int                  @default(0)
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
+
+  project    Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  commitment ProjectCommitment @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+
+  @@index([commitmentId])
+  @@index([projectId])
+}
+
+/// A bill against a supplier or project-cost commitment. A tradie's bill is a
+/// TradieInvoice on their booking; this is everyone else's.
+model CommitmentBill {
+  id               String               @id @default(uuid())
+  projectId        String
+  commitmentId     String
+  invoiceNumber    String
+  issuedDate       DateTime
+  dueDate          DateTime?
+  subTotal         Decimal              @db.Decimal(12, 2)
+  totalTax         Decimal              @db.Decimal(12, 2)
+  total            Decimal              @db.Decimal(12, 2)
+  amountPaid       Decimal              @default(0) @db.Decimal(12, 2)
+  paidAt           DateTime?
+  paymentReference String?
+  status           CommitmentBillStatus @default(APPROVED)
+  documentUrl      String?
+  documentName     String?
+  notes            String?              @db.Text
+  voidReason       String?
+  enteredById      String?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  project    Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  commitment ProjectCommitment @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+
+  @@index([commitmentId])
+  @@index([projectId])
+}
+
+/// Client money received, recorded by hand before Xero holds it. A stage
+/// whose Xero claim records a payment is read from Xero, and its manual
+/// receipts are shown as superseded rather than counted a second time.
+model ClientReceipt {
+  id           String        @id @default(uuid())
+  projectId    String
+  projectStage ProjectStage?
+  /// As received: inc GST.
+  amount       Decimal       @db.Decimal(12, 2)
+  receivedDate DateTime
+  reference    String?
+  recordedById String?
+  voidedAt     DateTime?
+  voidReason   String?
+  createdAt    DateTime      @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+/// Every money-related change on a project: who, when, through what, and the
+/// values before and after. The project's ActivityLog is read by site
+/// managers; this is not, because it carries amounts.
+model FinancialAuditEvent {
+  id         String   @id @default(uuid())
+  projectId  String
+  recordType String
+  recordId   String
+  action     String
+  actorId    String?
+  /// APP, EVE, XERO, EMAIL or SYSTEM.
+  channel    String
+  before     Json?
+  after      Json?
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@index([recordType, recordId])
 }

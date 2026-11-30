@@ -12,6 +12,7 @@ import { anonymousPrincipal, systemPrincipal } from "@/lib/domain/principal";
 import {
   confirmEmailedTradieInvoice,
   dismissEmailedTradieInvoice,
+  holdEmailedTradieInvoice,
   invoiceAttachmentCandidates,
   placeEmailedTradieInvoice,
   queueEmailedTradieInvoice,
@@ -238,7 +239,60 @@ describe("settling an emailed invoice", () => {
     };
     assert.equal(args.data.status, "CONFIRMED");
     assert.equal(args.data.invoiceId, "invoice-1");
-    assert.equal(args.where.status, "PENDING");
+    // Waiting or held: either can still be approved, and nothing settled
+    // elsewhere can be settled again.
+    assert.deepEqual(args.where.status, { in: ["PENDING", "HELD"] });
+  });
+
+  test("a held entry can still be approved, against the version reviewed", async () => {
+    const recorder = recordingDb({
+      ...pending,
+      "tradieInvoiceInbox.findUnique": {
+        id: "inbox-1",
+        projectId: PROJECT.id,
+        status: "HELD",
+        version: 3,
+      },
+    });
+    await confirmEmailedTradieInvoice(
+      adminPrincipal(),
+      {
+        inboxId: "inbox-1",
+        invoiceId: "invoice-1",
+        projectId: PROJECT.id,
+        version: 3,
+      },
+      recorder.db,
+    );
+    const [update] = recorder.writes();
+    const args = update.args as { where: Record<string, unknown> };
+    assert.equal(args.where.version, 3);
+  });
+
+  test("holding needs the entry to be waiting, and says why when it is not", async () => {
+    const recorder = recordingDb({
+      ...pending,
+      "tradieInvoiceInbox.findUnique": {
+        id: "inbox-1",
+        projectId: PROJECT.id,
+        status: "HELD",
+        version: 1,
+      },
+    });
+    await assert.rejects(
+      holdEmailedTradieInvoice(
+        adminPrincipal(),
+        {
+          inboxId: "inbox-1",
+          projectId: PROJECT.id,
+          reason: "Checking",
+          version: 1,
+        },
+        recorder.db,
+      ),
+      DomainTransitionError,
+    );
+    assert.deepEqual(recorder.writes(), []);
   });
 
   test("one already settled is refused", async () => {

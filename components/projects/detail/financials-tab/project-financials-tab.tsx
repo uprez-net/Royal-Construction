@@ -4,420 +4,106 @@ import {
   QueryClient,
   QueryClientProvider,
   useQuery,
-  useQueryClient,
 } from "@tanstack/react-query";
-import {
-  functionalUpdate,
-  type ExpandedState,
-  type Updater,
-} from "@tanstack/react-table";
-import {
-  AlertTriangle,
-  ChevronsDownUp,
-  ChevronsUpDown,
-  Plus,
-} from "lucide-react";
-import { usePathname, useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
-import { toast } from "sonner";
+import { AlertTriangle, Lock, RefreshCw } from "lucide-react";
+import { useState } from "react";
 
-import { SectionCard } from "@/components/common/section-card";
 import {
-  FilterChip,
-  FilterChips,
-  ListToolbar,
-  TOOLBAR_BUTTON_CLASS,
-  TOOLBAR_SELECT_TRIGGER_CLASS,
-  ToolbarSearch,
+  KPI_CELL_CLASS,
+  KPI_LABEL_CLASS,
+  KpiBand,
+  kpiValueClass,
+} from "@/components/common/kpi-band";
+import {
+  VIEW_TABS_LIST_CLASS,
+  VIEW_TABS_TRIGGER_CLASS,
 } from "@/components/common/list-toolbar";
-import { CreateVariationModal } from "@/components/projects/create-variation-modal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { useDebounce } from "@/hooks/use-debounce";
-import {
-  allocateTradieInvoiceAction,
-  dismissEmailedInvoiceAction,
-  fetchProjectFinancials,
-  setMilestonePriceAction,
-  setMilestoneTradieFigureAction,
-  type ProjectFinancialsResult,
-} from "@/lib/data/project-financials";
-import type { EmailedTradieInvoice } from "@/lib/domain/tradies/invoice-inbox";
-import type {
-  FinancialActivity,
-  FinancialBooking,
-  FinancialInvoice,
-} from "@/lib/domain/projects/financial-report";
-import type { ProjectFinancials } from "@/lib/domain/projects/financials";
-import type { TradieFigure } from "@/lib/domain/projects/milestone-tradie-figures";
-import {
-  countMatches,
-  FINANCIAL_VIEW_LABELS,
-  FINANCIAL_VIEWS,
-  isFilterActive,
-  isFinancialView,
-  type FinancialFilter,
-} from "@/lib/projects/financial-filters";
-import { PROJECT_STAGE_LABELS, type ProjectDetail } from "@/types/project";
-import type { ProjectStage } from "@prisma/client";
+import { PageSkeleton, Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { fetchProjectFinanceOverview } from "@/lib/data/project-finance";
+import type { ProjectFinanceOverview } from "@/lib/domain/project-finance/overview";
+import { cn } from "@/lib/utils";
+import type { ProjectDetail } from "@/types/project";
 
-import { ActivityDetail, InvoiceList } from "./activity-detail";
+import { BillsView } from "./bills-view";
+import { CashFlowView } from "./cash-flow-view";
+import { CommitmentsView } from "./commitments-view";
 import {
-  forecastToneClass,
-  formatCents,
-  formatSignedCents,
-  MoneyWithGst,
-  ProfitLoss,
-} from "./money";
-import { EmailedInvoices } from "./emailed-invoices";
-import {
-  RecordInvoiceDialog,
-  type BookingOption,
-  type RecordInvoicePrefill,
-} from "./record-invoice-dialog";
-import { StageFinancialsCard } from "./stage-financials-card";
-import { RecheckInvoiceDialog } from "./recheck-invoice-dialog";
-import { VoidInvoiceDialog } from "./void-invoice-dialog";
+  FINANCE_VIEW_LABELS,
+  FINANCE_VIEWS,
+  FinanceProvider,
+  columnName,
+  financeKey,
+  useFinance,
+  useFinanceUrl,
+  type FinanceView,
+} from "./finance-context";
+import { MaterialsView } from "./materials-view";
+import { formatDay, formatDollars, formatLongDay } from "./money";
 
-// The filter lives in the URL, so a filtered view can be shared and survives
-// a reload; the search box writes to it once typing settles.
-const PARAM = { search: "fq", tradie: "ftradie", view: "fview" } as const;
-
-function financialsKey(projectId: string) {
-  return ["project-financials", projectId] as const;
-}
-
-function walk(
-  activities: readonly FinancialActivity[],
-  visit: (activity: FinancialActivity, path: readonly string[]) => void,
-  path: readonly string[] = [],
-) {
-  for (const activity of activities) {
-    visit(activity, path);
-    walk(activity.children, visit, [...path, activity.name]);
+/** A read that failed, with the status that says whether a retry can help. */
+class FinanceReadError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
   }
 }
 
-/** Every booking the report shows, wherever it sits. */
-function allBookings(report: ProjectFinancials) {
-  const rows: { booking: FinancialBooking; where: string }[] = [];
-  for (const stage of report.stages) {
-    walk(stage.activities, (activity, path) => {
-      for (const booking of activity.bookings) {
-        rows.push({
-          booking,
-          where: [
-            PROJECT_STAGE_LABELS[stage.stage],
-            ...path,
-            activity.name,
-          ].join(" › "),
-        });
-      }
-    });
-  }
-  for (const booking of report.unassigned.bookings) {
-    rows.push({ booking, where: "No activity" });
-  }
-  return rows;
-}
-
-function bookingOptions(report: ProjectFinancials): BookingOption[] {
-  return allBookings(report).map(({ booking, where }) => ({
-    id: booking.id,
-    label: `${booking.tradieName} — ${where}`,
-    tradieId: booking.tradieId,
-  }));
-}
-
-/**
- * The project's profit and loss, activity by activity (issue #405).
- *
- * One card per build stage, each a table of its activities; an activity opens
- * onto its bookings and their invoices, a parent onto its sub-activities too.
- * The filter on top applies to every stage at once. Figures come from the
- * domain report whole — this screen adds nothing up itself.
- *
- * It brings its own QueryClient. The app shell's provider wraps only the
- * notifications bell, not the page, so without this every `useQuery` below
- * threw "No QueryClient set" and the project page's error boundary showed
- * "This project could not be loaded" for every project. The modal manager
- * gives its modals their own client for the same reason.
- */
-export function ProjectFinancialsTab({ project }: { project: ProjectDetail }) {
-  const [queryClient] = useState(() => new QueryClient());
-  return (
-    <QueryClientProvider client={queryClient}>
-      <FinancialsTab project={project} />
-    </QueryClientProvider>
-  );
-}
-
-function FinancialsTab({ project }: { project: ProjectDetail }) {
-  const queryClient = useQueryClient();
+/** The section itself, for a caller that provides the QueryClient. */
+export function ProjectFinancialsSection({ projectId }: { projectId: string }) {
+  const url = useFinanceUrl();
   const query = useQuery({
-    queryKey: financialsKey(project.id),
-    // Fresh each time the tab is opened: bookings and invoices change from the
-    // Tradies tab, Eve and the Xero webhook, none of which can reach this cache.
-    refetchOnMount: "always",
-    staleTime: 0,
+    queryKey: financeKey(projectId),
     queryFn: async () => {
-      const result = await fetchProjectFinancials(project.id);
-      if (!result.ok) throw new Error(result.error);
-      return result.report;
+      const result = await fetchProjectFinanceOverview(projectId);
+      if (!result.ok) throw new FinanceReadError(result.error, result.status);
+      return result.overview;
     },
+    // A refusal will not change on retry; a dropped connection may.
+    retry: (count, error) =>
+      !(error instanceof FinanceReadError && error.status < 500) && count < 2,
+    staleTime: 30_000,
   });
 
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
-  const searchParam = searchParams.get(PARAM.search) ?? "";
-  const tradieParam = searchParams.get(PARAM.tradie);
-  const viewParam = searchParams.get(PARAM.view);
-  // One object per URL, not per render: it is the table's global filter, and
-  // a new one each render would have every stage filter its rows again.
-  const filter = useMemo<FinancialFilter>(
-    () => ({
-      search: searchParam,
-      tradieId: tradieParam,
-      view: isFinancialView(viewParam) ? viewParam : "all",
-    }),
-    [searchParam, tradieParam, viewParam],
-  );
-  const [searchBox, setSearchBox] = useState(filter.search);
-  const debouncedSearch = useDebounce(searchBox, 250);
-
-  const [expanded, setExpanded] = useState<ExpandedState>({});
-  // Every stage starts closed; the operator opens the ones they want.
-  const [openStages, setOpenStages] = useState<ReadonlySet<ProjectStage>>(
-    () => new Set(),
-  );
-  const [recordFor, setRecordFor] = useState<string | null | undefined>(
-    undefined,
-  );
-  const [voiding, setVoiding] = useState<FinancialInvoice | null>(null);
-  const [recheckFor, setRecheckFor] = useState<string | null>(null);
-  const [prefill, setPrefill] = useState<RecordInvoicePrefill | null>(null);
-  // `undefined` is closed; a milestone id opens the wizard on that activity.
-  const [variationFor, setVariationFor] = useState<string | undefined>(
-    undefined,
-  );
-
-  // The browser's replaceState rather than router.replace: the tab loads its
-  // own data, so a keystroke must not re-render the server page. Next keeps
-  // useSearchParams in step with it.
-  function writeParams(
-    changes: Partial<Record<keyof typeof PARAM, string | null>>,
-  ) {
-    const params = new URLSearchParams(window.location.search);
-    for (const [key, value] of Object.entries(changes)) {
-      const name = PARAM[key as keyof typeof PARAM];
-      if (value) params.set(name, value);
-      else params.delete(name);
-    }
-    window.history.replaceState(null, "", `${pathname}?${params.toString()}`);
-  }
-
-  useEffect(() => {
-    const typed = debouncedSearch.trim();
-    if (
-      typed
-      === (new URLSearchParams(window.location.search).get(PARAM.search) ?? "")
-    )
-      return;
-    writeParams({ search: typed || null });
-    // Only the typing drives this; see projects-client.tsx.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedSearch]);
-
-  const report = query.data;
-  const active = isFilterActive(filter);
-  const globalFilter = active ? filter : undefined;
-
-  const counts = useMemo(
-    () =>
-      report
-        ? countMatches(
-            report.stages.flatMap((stage) => stage.activities),
-            filter,
-          )
-        : { shown: 0, total: 0 },
-    [report, filter],
-  );
-
-  const tradies = useMemo(() => {
-    if (!report) return [];
-    const seen = new Map<string, string>();
-    for (const { booking } of allBookings(report)) {
-      seen.set(booking.tradieId, booking.tradieName);
-    }
-    for (const invoice of report.unallocatedInvoices) {
-      seen.set(invoice.tradieId, invoice.tradieName);
-    }
-    return [...seen]
-      .map(([id, name]) => ({ id, name }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [report]);
-
-  const options = useMemo(
-    () => (report ? bookingOptions(report) : []),
-    [report],
-  );
-
-  function applyResult(result: Extract<ProjectFinancialsResult, { ok: true }>) {
-    queryClient.setQueryData(financialsKey(project.id), result.report);
-  }
-
-  function confirmEmailed(entry: EmailedTradieInvoice) {
-    setPrefill({
-      document: { name: entry.documentName, url: entry.documentUrl },
-      dueDate: entry.dueDate,
-      inboxId: entry.id,
-      invoiceNumber: entry.invoiceNumber,
-      issuedDate: entry.issuedDate,
-      receivedAt: entry.receivedAt,
-      scheduleId: entry.scheduleId,
-      subTotalCents: entry.subTotalCents,
-      totalTaxCents: entry.totalTaxCents,
-    });
-    setRecordFor(entry.scheduleId);
-  }
-
-  async function dismissEmailed(entry: EmailedTradieInvoice) {
-    try {
-      const result = await dismissEmailedInvoiceAction({
-        inboxId: entry.id,
-        projectId: project.id,
-      });
-      if (!result.ok) {
-        toast.error(result.error);
-        return;
-      }
-      applyResult(result);
-      toast.success("Emailed invoice set aside.");
-    } catch {
-      toast.error("The emailed invoice could not be set aside. Try again.");
-    }
-  }
-
-  async function allocate(invoice: FinancialInvoice, scheduleId: string) {
-    try {
-      const result = await allocateTradieInvoiceAction({
-        invoiceId: invoice.id,
-        projectId: project.id,
-        scheduleId,
-      });
-      if (!result.ok) {
-        toast.error(result.error);
-        return;
-      }
-      applyResult(result);
-      toast.success("Invoice allocated.");
-    } catch {
-      toast.error("The invoice could not be allocated. Try again.");
-    }
-  }
-
-  async function savePrice(
-    activity: FinancialActivity,
-    price: number,
-  ): Promise<boolean> {
-    try {
-      const result = await setMilestonePriceAction({
-        milestoneId: activity.id,
-        previousPriceCents: activity.priceCents,
-        price,
-        projectId: project.id,
-      });
-      if (!result.ok) {
-        toast.error(result.error);
-        // A price moved under the operator: show them the figure it moved to.
-        void queryClient.invalidateQueries({
-          queryKey: financialsKey(project.id),
-        });
-        return false;
-      }
-      applyResult(result);
-      toast.success(`${activity.name} repriced.`);
-      return true;
-    } catch {
-      toast.error("The price could not be saved. Try again.");
-      return false;
-    }
-  }
-
-  async function saveTradieFigure(
-    activity: FinancialActivity,
-    figure: TradieFigure,
-    ownCents: number | null,
-  ): Promise<boolean> {
-    const label = figure === "quoted" ? "Tradie quoted" : "Total invoiced";
-    try {
-      const result = await setMilestoneTradieFigureAction({
-        amount: ownCents === null ? null : ownCents / 100,
-        figure,
-        milestoneId: activity.id,
-        previousCents:
-          figure === "quoted"
-            ? activity.quotedOverrideCents
-            : activity.invoicedOverrideCents,
-        projectId: project.id,
-      });
-      if (!result.ok) {
-        toast.error(result.error);
-        // The figure moved under the operator: show them where it went.
-        void queryClient.invalidateQueries({
-          queryKey: financialsKey(project.id),
-        });
-        return false;
-      }
-      applyResult(result);
-      toast.success(
-        ownCents === null
-          ? `${activity.name}: ${label} is back to the ${figure === "quoted" ? "bookings'" : "invoices'"} figure.`
-          : `${activity.name}: ${label} saved.`,
-      );
-      return true;
-    } catch {
-      toast.error(
-        `The ${label.toLowerCase()} figure could not be saved. Try again.`,
-      );
-      return false;
-    }
-  }
-
-  const actions = {
-    onPrice: savePrice,
-    onTradieFigure: saveTradieFigure,
-    onRecord: (scheduleId: string) => setRecordFor(scheduleId),
-    onVoid: (invoice: FinancialInvoice) => setVoiding(invoice),
-    onRecheck: (scheduleId: string) => setRecheckFor(scheduleId),
-    onVariation: (milestoneId: string) => setVariationFor(milestoneId),
-  };
-
-  const onExpandedChange = (updater: Updater<ExpandedState>) =>
-    setExpanded((previous) => functionalUpdate(updater, previous));
-
-  if (query.isPending) return <FinancialsSkeleton />;
-  if (query.isError || !report) {
+  if (query.isPending) {
     return (
+      <PageSkeleton label="Loading financials" className="space-y-3">
+        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-10 w-80" />
+        <Skeleton className="h-72 w-full" />
+      </PageSkeleton>
+    );
+  }
+
+  if (query.isError && !query.data) {
+    const denied =
+      query.error instanceof FinanceReadError && query.error.status === 403;
+    // A failed read never renders as an empty project or a clear inbox.
+    return denied ? (
+      <Alert>
+        <Lock />
+        <AlertTitle>Financials are the office&apos;s</AlertTitle>
+        <AlertDescription>
+          This account cannot see this project&apos;s cash flow, costs or bills.
+        </AlertDescription>
+      </Alert>
+    ) : (
       <Alert variant="destructive">
         <AlertTriangle />
-        <AlertTitle>Financials could not be loaded</AlertTitle>
-        <AlertDescription>
-          <p>{query.error?.message ?? "Something went wrong."}</p>
+        <AlertTitle>The financials could not be loaded</AlertTitle>
+        <AlertDescription className="space-y-3">
+          <p>{query.error.message}</p>
           <Button
+            type="button"
             variant="outline"
             size="sm"
             onClick={() => void query.refetch()}
           >
+            <RefreshCw className="size-4" aria-hidden="true" />
             Try again
           </Button>
         </AlertDescription>
@@ -425,409 +111,270 @@ function FinancialsTab({ project }: { project: ProjectDetail }) {
     );
   }
 
-  const { totals } = report;
-  const allExpanded = expanded === true;
-
+  const overview = query.data!;
   return (
-    <div className="space-y-4">
-      {/* The whole project, first thing on the tab, whatever the filter shows. */}
-      <Card className="bg-card p-4 shadow-sm sm:p-5">
-        <h3 className="sr-only">Project totals</h3>
-        <dl className="grid grid-cols-2 gap-4 text-sm lg:grid-cols-5">
-          <div>
-            <dt className="text-muted-foreground">Quoted price</dt>
-            <dd className="mt-1 text-lg">
-              <MoneyWithGst
-                cents={totals.tenderCents}
-                gstCents={totals.tenderGstCents}
-              />
-            </dd>
-            {totals.chargeableVariationCents > 0 ? (
-              <dd className="text-xs text-muted-foreground">
-                incl. {formatCents(totals.chargeableVariationCents)} in
-                variations
-              </dd>
-            ) : null}
-            {totals.promotionalVariationCents > 0 ? (
-              <dd className="text-xs text-destructive-ink">
-                {formatCents(totals.promotionalVariationCents)} promotional,
-                borne by the builder
-              </dd>
-            ) : null}
-          </div>
-          <div>
-            <dt className="text-muted-foreground">Tradie quoted</dt>
-            <dd className="mt-1 text-lg">
-              <MoneyWithGst
-                cents={totals.quotedCents}
-                gstCents={totals.quotedGstCents}
-              />
-            </dd>
-          </div>
-          <div>
-            <dt className="text-muted-foreground">Total invoiced</dt>
-            <dd className="mt-1 text-lg">
-              <MoneyWithGst
-                cents={totals.invoicedCents}
-                gstCents={totals.invoicedGstCents}
-              />
-            </dd>
-            {totals.unallocatedCents > 0 ? (
-              <dd className="text-xs text-muted-foreground">
-                incl. {formatCents(totals.unallocatedCents)} not yet allocated
-              </dd>
-            ) : null}
-          </div>
-          <div>
-            <dt className="text-muted-foreground">Profit/Loss to date</dt>
-            <dd className="mt-1 text-right text-base lg:text-left">
-              <ProfitLoss figures={totals} showForecast={false} />
-            </dd>
-            <dd className="text-xs text-muted-foreground">
-              On the activities invoiced so far
-            </dd>
-          </div>
-          <div>
-            <dt className="text-muted-foreground">Forecast at completion</dt>
-            <dd className="mt-1 text-lg">
-              <span
-                className={`font-mono font-medium tabular-nums ${forecastToneClass(totals.forecastProfitCents)}`}
-              >
-                {formatSignedCents(totals.forecastProfitCents)}
-              </span>
-              {totals.forecastPercent !== null ? (
-                <span className="ml-1 font-mono text-sm tabular-nums text-muted-foreground">
-                  {totals.forecastPercent.toFixed(1)}%
-                </span>
-              ) : null}
-            </dd>
-            <dd className="text-xs text-muted-foreground">
-              Quoted price less each booking&apos;s quote or invoices, whichever
-              is more
-            </dd>
-          </div>
-        </dl>
-      </Card>
-
-      {/* The filter for every stage at once. A toolbar on the tab, not a card:
-          the stage cards below are the list it filters. */}
-      <ListToolbar
-        start={
-          <>
-            <FilterChips role="group" aria-label="Show">
-              {FINANCIAL_VIEWS.map((view) => {
-                const selected = filter.view === view;
-                return (
-                  <FilterChip
-                    key={view}
-                    active={selected}
-                    onClick={() => {
-                      // A chip cannot be switched off, as the toggle group
-                      // before it could not: clicking the active one does nothing.
-                      if (selected) return;
-                      writeParams({ view: view === "all" ? null : view });
-                      if (view !== "all") setExpanded(true);
-                    }}
-                  >
-                    {FINANCIAL_VIEW_LABELS[view]}
-                  </FilterChip>
-                );
-              })}
-            </FilterChips>
-            {active ? (
-              <p className="text-sm text-muted-foreground" role="status">
-                Showing {counts.shown} of {counts.total} activities
-                <Button
-                  type="button"
-                  variant="link"
-                  size="sm"
-                  onClick={() => {
-                    setSearchBox("");
-                    writeParams({ search: null, tradie: null, view: null });
-                  }}
-                >
-                  Clear filters
-                </Button>
-              </p>
-            ) : null}
-          </>
-        }
-      >
-        <ToolbarSearch
-          value={searchBox}
-          onChange={(event) => {
-            const next = event.target.value;
-            // A search reaches into collapsed parents, so open them
-            // as it starts.
-            if (next.trim() && !searchBox.trim()) setExpanded(true);
-            setSearchBox(next);
-          }}
-          placeholder="Search activities, tradies or invoice numbers"
-          aria-label="Search activities, tradies or invoice numbers"
+    <FinanceProvider overview={overview} projectId={projectId} url={url}>
+      <div className="space-y-4">
+        <FreshnessLine
+          overview={overview}
+          refreshing={query.isFetching}
+          failed={query.isError}
+          onRefresh={() => void query.refetch()}
+          updatedAt={query.dataUpdatedAt}
         />
-        <Select
-          value={filter.tradieId ?? "all"}
-          onValueChange={(value) => {
-            writeParams({ tradie: value === "all" ? null : value });
-            if (value !== "all") setExpanded(true);
-          }}
+        <FinanceSummary />
+        <Tabs
+          value={url.view}
+          onValueChange={(value) => url.openView(value as FinanceView)}
+          className="gap-4"
         >
-          <SelectTrigger
-            className={`${TOOLBAR_SELECT_TRIGGER_CLASS} sm:w-56`}
-            aria-label="Tradie"
+          <TabsList
+            variant="line"
+            aria-label="Financial views"
+            className={VIEW_TABS_LIST_CLASS}
           >
-            <SelectValue placeholder="All tradies" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All tradies</SelectItem>
-            {tradies.map((tradie) => (
-              <SelectItem key={tradie.id} value={tradie.id}>
-                {tradie.name}
-              </SelectItem>
+            {FINANCE_VIEWS.map((view) => (
+              <TabsTrigger
+                key={view}
+                value={view}
+                className={VIEW_TABS_TRIGGER_CLASS}
+              >
+                {FINANCE_VIEW_LABELS[view]}
+                {view === "bills"
+                && overview.bills.pendingCount
+                  + overview.bills.unallocated.length
+                  > 0 ? (
+                  <span className="ml-1 rounded-full bg-warning-light px-1.5 text-[11px] font-semibold tabular-nums text-warning-ink">
+                    {overview.bills.pendingCount
+                      + overview.bills.unallocated.length}
+                    <span className="sr-only"> waiting</span>
+                  </span>
+                ) : null}
+              </TabsTrigger>
             ))}
-          </SelectContent>
-        </Select>
+          </TabsList>
+          <TabsContent value="cash">
+            <CashFlowView />
+          </TabsContent>
+          <TabsContent value="commitments">
+            <CommitmentsView />
+          </TabsContent>
+          <TabsContent value="bills">
+            <BillsView />
+          </TabsContent>
+          <TabsContent value="materials">
+            <MaterialsView />
+          </TabsContent>
+        </Tabs>
+      </div>
+    </FinanceProvider>
+  );
+}
+
+/**
+ * The project's Financials section: Cash flow, Commitments, Bills inbox and
+ * Materials, over one summary band.
+ *
+ * It brings its own QueryClient so it works wherever it is mounted.
+ */
+export function ProjectFinancialsTab({ project }: { project: ProjectDetail }) {
+  const [queryClient] = useState(() => new QueryClient());
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ProjectFinancialsSection projectId={project.id} />
+    </QueryClientProvider>
+  );
+}
+
+function FreshnessLine({
+  overview,
+  refreshing,
+  failed,
+  onRefresh,
+  updatedAt,
+}: {
+  overview: ProjectFinanceOverview;
+  refreshing: boolean;
+  failed: boolean;
+  onRefresh: () => void;
+  updatedAt: number;
+}) {
+  const loaded = new Date(updatedAt).toLocaleTimeString("en-AU", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: overview.timeZone,
+  });
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+      <p>
+        As of <span className="font-mono">{formatLongDay(overview.asOf)}</span>{" "}
+        ({overview.timeZone.replace("_", " ")}) · {overview.currencyCode} ·
+        project level, all dwellings together
+      </p>
+      <div className="flex items-center gap-2" role="status">
+        {failed ? (
+          <span className="font-medium text-warning-ink">
+            Could not refresh. Showing figures loaded at {loaded}.
+          </span>
+        ) : refreshing ? (
+          <span>Refreshing…</span>
+        ) : (
+          <span>Loaded at {loaded}</span>
+        )}
         <Button
           type="button"
-          variant="outline"
-          className={TOOLBAR_BUTTON_CLASS}
-          onClick={() => setExpanded(allExpanded ? {} : true)}
+          variant="ghost"
+          size="sm"
+          onClick={onRefresh}
+          disabled={refreshing}
+          aria-label="Reload the financials"
         >
-          {allExpanded ? (
-            <ChevronsDownUp className="size-4" aria-hidden="true" />
-          ) : (
-            <ChevronsUpDown className="size-4" aria-hidden="true" />
-          )}
-          {allExpanded ? "Collapse all" : "Expand all"}
-        </Button>
-        <Button
-          type="button"
-          className={TOOLBAR_BUTTON_CLASS}
-          onClick={() => setRecordFor(null)}
-          disabled={options.length === 0}
-        >
-          <Plus className="size-4" aria-hidden="true" />
-          Record invoice
-        </Button>
-      </ListToolbar>
-
-      {report.emailedInvoices.length > 0 ? (
-        <EmailedInvoices
-          invoices={report.emailedInvoices}
-          bookings={options}
-          onConfirm={confirmEmailed}
-          onDismiss={(entry) => void dismissEmailed(entry)}
-        />
-      ) : null}
-
-      {report.unallocatedInvoices.length > 0 ? (
-        <SectionCard
-          title="Invoices to allocate"
-          description="From Xero, on this project, but not matched to one booking. They count in the totals below and in no activity until they are put against the booking they bill."
-          titleAs="h3"
-        >
-          <ul className="space-y-3">
-            {report.unallocatedInvoices.map((invoice) => {
-              const choices = options.filter(
-                (option) => option.tradieId === invoice.tradieId,
-              );
-              return (
-                <li key={invoice.id} className="space-y-2">
-                  <InvoiceList invoices={[invoice]} onVoid={actions.onVoid} />
-                  <Select
-                    onValueChange={(value) => void allocate(invoice, value)}
-                  >
-                    <SelectTrigger
-                      className="w-full sm:w-96"
-                      aria-label={`Allocate invoice ${invoice.invoiceNumber ?? ""} to a booking`}
-                      disabled={choices.length === 0}
-                    >
-                      <SelectValue
-                        placeholder={
-                          choices.length
-                            ? "Allocate to a booking…"
-                            : `${invoice.tradieName} has no booking on this project`
-                        }
-                      />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {choices.map((option) => (
-                        <SelectItem key={option.id} value={option.id}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </li>
-              );
-            })}
-          </ul>
-        </SectionCard>
-      ) : null}
-
-      {report.stages.length === 0 ? (
-        <p className="py-6 text-sm text-muted-foreground">
-          This project has no activities yet, so there is nothing to compare.
-        </p>
-      ) : null}
-
-      {report.stages.map((stage) => (
-        <StageFinancialsCard
-          key={stage.stage}
-          stage={stage}
-          filter={globalFilter}
-          open={active || openStages.has(stage.stage)}
-          onOpenChange={(open) =>
-            setOpenStages((previous) => {
-              const next = new Set(previous);
-              if (open) next.add(stage.stage);
-              else next.delete(stage.stage);
-              return next;
-            })
-          }
-          expanded={expanded}
-          onExpandedChange={onExpandedChange}
-          actions={actions}
-        />
-      ))}
-
-      {active && counts.shown === 0 ? (
-        <p className="py-6 text-center text-sm text-muted-foreground">
-          No activity matches these filters.
-        </p>
-      ) : null}
-
-      {report.unassigned.bookings.length > 0 && !active ? (
-        <SectionCard
-          title="Bookings on no activity"
-          description="Committed or invoiced, but not booked against an activity, so there is no tender to set them against."
-          titleAs="h3"
-        >
-          <ActivityDetail
-            actions={actions}
-            bookings={report.unassigned.bookings}
-            hasChildren={false}
+          <RefreshCw
+            className={cn("size-4", refreshing && "animate-spin")}
+            aria-hidden="true"
           />
-        </SectionCard>
-      ) : null}
-
-      <RecordInvoiceDialog
-        open={recordFor !== undefined}
-        onOpenChange={(open) => {
-          if (!open) {
-            setRecordFor(undefined);
-            setPrefill(null);
-          }
-        }}
-        projectId={project.id}
-        bookings={options}
-        initialScheduleId={recordFor ?? null}
-        prefill={prefill}
-        onRecorded={(result) => {
-          applyResult(result);
-          toast.success(
-            prefill ? "Emailed invoice recorded." : "Invoice recorded.",
-          );
-        }}
-      />
-      <RecheckInvoiceDialog
-        projectId={project.id}
-        scheduleId={recheckFor}
-        onOpenChange={(open) => {
-          if (!open) setRecheckFor(null);
-        }}
-      />
-      <CreateVariationModal
-        projectId={project.id}
-        open={variationFor !== undefined}
-        onOpenChange={(open) => {
-          if (!open) setVariationFor(undefined);
-        }}
-        initialMilestoneId={variationFor}
-        onSuccess={() =>
-          void queryClient.invalidateQueries({
-            queryKey: financialsKey(project.id),
-          })
-        }
-      />
-      <VoidInvoiceDialog
-        invoice={voiding}
-        projectId={project.id}
-        onOpenChange={(open) => {
-          if (!open) setVoiding(null);
-        }}
-        onVoided={(result) => {
-          applyResult(result);
-          toast.success("Invoice voided.");
-        }}
-      />
+        </Button>
+      </div>
     </div>
   );
 }
 
-/** The tab's shape while its figures load: filter bar, two stages, totals. */
-function FinancialsSkeleton() {
+function SummaryCell({
+  label,
+  value,
+  foot,
+  tone = "plain",
+  onOpen,
+  openLabel,
+}: {
+  label: string;
+  value: string;
+  foot: React.ReactNode;
+  tone?: "plain" | "bad";
+  onOpen: () => void;
+  openLabel: string;
+}) {
   return (
-    <div
-      className="space-y-4"
-      role="status"
-      aria-label="Loading the project's profit and loss"
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`${label}: ${value}. ${openLabel}`}
+      className={cn(
+        KPI_CELL_CLASS,
+        "text-left transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring",
+        tone === "bad" && "bg-destructive-light",
+      )}
     >
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 pb-3">
-        <div className="flex gap-1">
-          {Array.from({ length: 4 }, (_, index) => (
-            <Skeleton key={index} className="h-8 w-24" />
-          ))}
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 pt-2 sm:ml-auto sm:w-auto sm:gap-3 sm:pt-0">
-          <Skeleton className="h-11 w-full sm:w-55" />
-          <Skeleton className="h-11 w-full sm:w-56" />
-          <Skeleton className="h-11 w-32" />
-          <Skeleton className="h-11 w-36" />
-        </div>
+      <div className={KPI_LABEL_CLASS}>{label}</div>
+      <div
+        className={cn(
+          kpiValueClass(true),
+          tone === "bad" && "text-destructive-ink",
+        )}
+      >
+        {value}
       </div>
-      {Array.from({ length: 2 }, (_, stage) => (
-        <Card
-          key={stage}
-          className="gap-0 overflow-hidden bg-card py-0 shadow-sm"
-        >
-          <div className="flex flex-wrap items-center gap-4 px-4 py-3 sm:px-5">
-            <Skeleton className="h-6 w-40" />
-            <Skeleton className="ml-auto h-4 w-72" />
-          </div>
-          <div className="border-t border-border/70">
-            <div className="flex gap-4 bg-muted/40 px-3 py-3">
-              <Skeleton className="h-3 w-24" />
-              <Skeleton className="ml-auto h-3 w-20" />
-              <Skeleton className="h-3 w-20" />
-              <Skeleton className="h-3 w-20" />
-              <Skeleton className="h-3 w-24" />
-            </div>
-            {Array.from({ length: 4 }, (_, row) => (
-              <div
-                key={row}
-                className="flex items-center gap-4 border-t border-border/70 px-3 py-3"
-              >
-                <Skeleton className="h-4 w-56" />
-                <Skeleton className="ml-auto h-4 w-20" />
-                <Skeleton className="h-4 w-20" />
-                <Skeleton className="h-4 w-20" />
-                <Skeleton className="h-4 w-28" />
-              </div>
-            ))}
-          </div>
-        </Card>
-      ))}
-      <Card className="bg-card p-4 shadow-sm sm:p-5">
-        <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
-          {Array.from({ length: 5 }, (_, index) => (
-            <div key={index} className="space-y-2">
-              <Skeleton className="h-3 w-24" />
-              <Skeleton className="h-6 w-28" />
-            </div>
-          ))}
-        </div>
-      </Card>
-    </div>
+      <div className="mt-1 text-xs text-muted-foreground">{foot}</div>
+    </button>
+  );
+}
+
+function FinanceSummary() {
+  const { overview, incGst, openView } = useFinance();
+  const { kpis } = overview;
+  const contract =
+    incGst && kpis.contract.incCents !== null
+      ? kpis.contract.incCents
+      : kpis.contract.exCents;
+  const contractBasis =
+    incGst && kpis.contract.incCents !== null ? "inc GST" : "ex GST";
+  const lowest = incGst ? kpis.lowest.inc : kpis.lowest.ex;
+  const cash = kpis.cashToday;
+
+  return (
+    <KpiBand className="grid-cols-2 lg:grid-cols-5">
+      <SummaryCell
+        label={`Contract (${contractBasis})`}
+        value={formatDollars(contract)}
+        onOpen={() => openView("cash")}
+        openLabel="Open the claim schedule in Cash flow."
+        foot={
+          <>
+            {kpis.contract.stagesFromContract} of 6 stages from the contract
+            {kpis.contract.variationCount
+              ? ` · ${kpis.contract.variationCount} approved variation${kpis.contract.variationCount === 1 ? "" : "s"}`
+              : ""}
+            {incGst && kpis.contract.incCents === null
+              ? " · tax not stated, shown ex GST"
+              : ""}
+          </>
+        }
+      />
+      <SummaryCell
+        label="Committed cost (ex GST)"
+        value={formatDollars(kpis.committed.agreedCents)}
+        onOpen={() => openView("commitments")}
+        openLabel="Open the commitments."
+        foot={
+          <>
+            {kpis.committed.count} commitment
+            {kpis.committed.count === 1 ? "" : "s"} · agreed incl. approved
+            changes
+            {kpis.committed.amountMissingCount
+              ? ` · ${kpis.committed.amountMissingCount} with no amount`
+              : ""}
+          </>
+        }
+      />
+      <SummaryCell
+        label="Forecast profit (ex GST)"
+        value={formatDollars(kpis.profit.profitCents)}
+        tone={kpis.profit.profitCents < 0 ? "bad" : "plain"}
+        onOpen={() => openView("commitments")}
+        openLabel="Open the commitments it is counted from."
+        foot={
+          <>
+            {kpis.profit.percent === null ? "—" : `${kpis.profit.percent}%`} ·
+            contract less the larger of agreed and billed · no overhead
+            allocation
+          </>
+        }
+      />
+      <SummaryCell
+        label={cash.kind === "BANK" ? "Project cash today" : "Net cash to date"}
+        value={formatDollars(
+          incGst || cash.kind === "BANK" ? cash.cents : cash.exCents,
+        )}
+        tone={cash.cents < 0 ? "bad" : "plain"}
+        onOpen={() => openView("cash")}
+        openLabel="Open Cash flow."
+        foot={
+          cash.kind === "BANK" && cash.opening ? (
+            <>
+              From {formatDollars(cash.opening.cents)} on{" "}
+              {formatDay(cash.opening.day)}
+              {cash.opening.source ? ` (${cash.opening.source})` : ""}, plus
+              actual receipts less payments
+            </>
+          ) : (
+            <>Actual receipts less payments · no opening balance recorded</>
+          )
+        }
+      />
+      <SummaryCell
+        label={`Lowest point ahead (${incGst ? "inc" : "ex"} GST)`}
+        value={lowest ? formatDollars(lowest.cents) : "—"}
+        tone={lowest && lowest.cents < 0 ? "bad" : "plain"}
+        onOpen={() => openView("cash")}
+        openLabel="Open Cash flow at the low point."
+        foot={
+          lowest
+            ? lowest.cents < 0
+              ? `${columnName(overview, lowest.column)} · funding gap ${formatDollars(lowest.fundingGapCents)}`
+              : `${columnName(overview, lowest.column)} · never below zero`
+            : "Nothing dated ahead"
+        }
+      />
+    </KpiBand>
   );
 }

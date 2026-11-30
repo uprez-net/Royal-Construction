@@ -208,7 +208,7 @@ const stageCommercialsSchema = z.object({
   paymentStages: z.array(paymentStageSchema).nullable().optional(),
 });
 
-function stageCommercials(
+export function stageCommercials(
   requirements: unknown,
 ):
   | { ok: true; value: z.infer<typeof stageCommercialsSchema> | null }

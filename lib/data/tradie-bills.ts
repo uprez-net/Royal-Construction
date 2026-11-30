@@ -108,6 +108,7 @@ async function billFromXero(
     },
     currencyCode: invoice.currencyCode ? String(invoice.currencyCode) : "AUD",
     dueDate: parseXeroDate(invoice.dueDate),
+    fullyPaidOnDate: parseXeroDate(invoice.fullyPaidOnDate),
     invoiceNumber: invoice.invoiceNumber ?? null,
     issuedDate: parseXeroDate(invoice.date) ?? new Date(),
     reference: invoice.reference ?? null,

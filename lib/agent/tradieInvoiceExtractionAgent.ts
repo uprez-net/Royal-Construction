@@ -63,6 +63,22 @@ export const tradieInvoiceExtractionSchema = z.object({
     .describe(
       "The business that issued the invoice — the tradie, not the customer it is billed to (Royal Constructions is the customer). Null if unclear.",
     ),
+  lineItems: z
+    .array(
+      z.object({
+        description: z
+          .string()
+          .default("")
+          .describe("The line's description exactly as printed."),
+        amount: amount("The line's amount EXCLUDING GST, as printed."),
+        tax: amount("The GST on the line, if the line prints it."),
+      }),
+    )
+    .max(60)
+    .default([])
+    .describe(
+      "Each charge line on the invoice, in order. Not the subtotal, GST or total rows. Empty if the invoice prints no separate lines.",
+    ),
 });
 
 const SYSTEM_PROMPT = `You read supplier invoices sent to Royal Constructions, an Australian residential builder, by its tradespeople.

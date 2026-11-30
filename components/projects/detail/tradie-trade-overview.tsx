@@ -35,7 +35,7 @@ import {
   shortDateFormat,
 } from "@/utils/formatters";
 
-import { BillingPill } from "./financials-tab/activity-detail";
+import { BillingPill } from "./billing-pill";
 import { ManualQuoteDialog } from "./manual-quote-dialog";
 import { TradieEmailThreadModal } from "./tradie-email-thread-modal";
 import { RequestDeliveryStatus } from "./request-delivery-status";

@@ -175,6 +175,12 @@ export type QueueEmailedInvoiceInput = {
   readonly subTotal: number | null;
   readonly totalTax: number | null;
   readonly total: number | null;
+  /** The lines read off it, dollars ex GST. Suggestions, like the rest. */
+  readonly lineItems?: readonly {
+    readonly description: string;
+    readonly amount: number | null;
+    readonly tax: number | null;
+  }[];
 };
 
 export type QueueEmailedInvoiceOutcome =
@@ -249,6 +255,19 @@ export async function queueEmailedTradieInvoice(
         graphMessageId: input.graphMessageId,
         invoiceNumber,
         issuedDate: day(input.issuedDate),
+        lineItems: input.lineItems?.length
+          ? input.lineItems.slice(0, 60).map((line) => ({
+              amount:
+                line.amount !== null && Number.isFinite(line.amount)
+                  ? line.amount
+                  : null,
+              description: line.description.slice(0, 300),
+              tax:
+                line.tax !== null && Number.isFinite(line.tax)
+                  ? line.tax
+                  : null,
+            }))
+          : undefined,
         mailbox:
           input.mailbox === "admin"
             ? GraphMailbox.ADMIN
@@ -283,7 +302,24 @@ export async function queueEmailedTradieInvoice(
   }
 }
 
-async function pendingEntry(
+/**
+ * Waiting for a decision: read and matched, or held while something is
+ * checked. Either can still be approved or rejected.
+ */
+export const UNDECIDED_INBOX_STATUSES: readonly TradieInvoiceInboxStatus[] = [
+  TradieInvoiceInboxStatus.PENDING,
+  TradieInvoiceInboxStatus.HELD,
+];
+
+const STATUS_WORD: Record<TradieInvoiceInboxStatus, string> = {
+  CONFIRMED: "approved",
+  DISMISSED: "rejected",
+  HELD: "held",
+  PENDING: "waiting",
+};
+
+/** An undecided entry on this project, or a refusal that says why not. */
+export async function undecidedInboxEntry(
   principal: DomainPrincipal,
   input: { readonly projectId: string; readonly inboxId: string },
   db: DomainDb,
@@ -291,7 +327,25 @@ async function pendingEntry(
   requireAdminPrincipal(principal);
   await authorizeProject(principal, input.projectId, db);
   const entry = await db.tradieInvoiceInbox.findUnique({
-    select: { id: true, projectId: true, status: true },
+    select: {
+      documentName: true,
+      documentUrl: true,
+      dueDate: true,
+      extracted: true,
+      id: true,
+      invoiceNumber: true,
+      issuedDate: true,
+      lineItems: true,
+      projectId: true,
+      reason: true,
+      scheduleId: true,
+      status: true,
+      subTotal: true,
+      total: true,
+      totalTax: true,
+      tradieId: true,
+      version: true,
+    },
     where: { id: input.inboxId },
   });
   if (!entry || entry.projectId !== input.projectId) {
@@ -299,9 +353,9 @@ async function pendingEntry(
       "That emailed invoice is not on this project.",
     );
   }
-  if (entry.status !== TradieInvoiceInboxStatus.PENDING) {
+  if (!UNDECIDED_INBOX_STATUSES.includes(entry.status)) {
     throw new DomainTransitionError(
-      `This emailed invoice was already ${entry.status.toLowerCase()}.`,
+      `This emailed invoice was already ${STATUS_WORD[entry.status]}.`,
       entry.status,
       TradieInvoiceInboxStatus.CONFIRMED,
     );
@@ -309,24 +363,37 @@ async function pendingEntry(
   return entry;
 }
 
-/** Settle an entry, refusing one somebody else settled first. */
+/**
+ * Settle an entry, refusing one somebody else settled first. With `version`,
+ * also refusing one corrected since the caller read it.
+ */
 async function settle(
   principal: DomainPrincipal,
   entryId: string,
-  data: { status: TradieInvoiceInboxStatus; invoiceId?: string },
+  data: {
+    status: TradieInvoiceInboxStatus;
+    invoiceId?: string;
+    reason?: string | null;
+  },
   db: DomainDb,
+  version?: number,
 ) {
   const settled = await db.tradieInvoiceInbox.updateMany({
     data: {
       ...data,
       decidedAt: new Date(),
       decidedById: attributionUserId(principal),
+      version: { increment: 1 },
     },
-    where: { id: entryId, status: TradieInvoiceInboxStatus.PENDING },
+    where: {
+      id: entryId,
+      status: { in: [...UNDECIDED_INBOX_STATUSES] },
+      ...(version === undefined ? {} : { version }),
+    },
   });
   if (settled.count !== 1) {
     throw new DomainTransitionError(
-      "This emailed invoice was settled in another tab.",
+      "This emailed invoice was changed or settled in another tab. Reload and try again.",
       TradieInvoiceInboxStatus.PENDING,
       data.status,
     );
@@ -343,10 +410,12 @@ export async function confirmEmailedTradieInvoice(
     readonly projectId: string;
     readonly inboxId: string;
     readonly invoiceId: string;
+    /** The version the reviewer approved, when they read one. */
+    readonly version?: number;
   },
   db: DomainDb,
 ): Promise<void> {
-  const entry = await pendingEntry(principal, input, db);
+  const entry = await undecidedInboxEntry(principal, input, db);
   await settle(
     principal,
     entry.id,
@@ -355,22 +424,79 @@ export async function confirmEmailedTradieInvoice(
       status: TradieInvoiceInboxStatus.CONFIRMED,
     },
     db,
+    input.version,
   );
 }
 
-/** Set an emailed invoice aside: a duplicate, or not this job's to pay. */
+/**
+ * Reject an emailed invoice: a duplicate, wrong, or not this job's to pay.
+ * The document and its history stay; nothing is sent to the tradie.
+ */
 export async function dismissEmailedTradieInvoice(
   principal: DomainPrincipal,
-  input: { readonly projectId: string; readonly inboxId: string },
+  input: {
+    readonly projectId: string;
+    readonly inboxId: string;
+    readonly reason?: string | null;
+    readonly version?: number;
+  },
   db: DomainDb,
 ): Promise<{ readonly projectId: string }> {
-  const entry = await pendingEntry(principal, input, db);
+  const entry = await undecidedInboxEntry(principal, input, db);
   await settle(
     principal,
     entry.id,
-    { status: TradieInvoiceInboxStatus.DISMISSED },
+    {
+      reason: input.reason?.trim() || null,
+      status: TradieInvoiceInboxStatus.DISMISSED,
+    },
     db,
+    input.version,
   );
+  return { projectId: entry.projectId };
+}
+
+/**
+ * Hold an emailed invoice while something is checked. It still counts
+ * nowhere, stops nudging the office, and can be approved or rejected later.
+ */
+export async function holdEmailedTradieInvoice(
+  principal: DomainPrincipal,
+  input: {
+    readonly projectId: string;
+    readonly inboxId: string;
+    readonly reason: string;
+    readonly version: number;
+  },
+  db: DomainDb,
+): Promise<{ readonly projectId: string }> {
+  const entry = await undecidedInboxEntry(principal, input, db);
+  if (entry.status === TradieInvoiceInboxStatus.HELD) {
+    throw new DomainTransitionError(
+      "This emailed invoice is already held.",
+      entry.status,
+      TradieInvoiceInboxStatus.HELD,
+    );
+  }
+  const updated = await db.tradieInvoiceInbox.updateMany({
+    data: {
+      reason: input.reason.trim(),
+      status: TradieInvoiceInboxStatus.HELD,
+      version: { increment: 1 },
+    },
+    where: {
+      id: entry.id,
+      status: TradieInvoiceInboxStatus.PENDING,
+      version: input.version,
+    },
+  });
+  if (updated.count !== 1) {
+    throw new DomainTransitionError(
+      "This emailed invoice was changed or settled in another tab. Reload and try again.",
+      TradieInvoiceInboxStatus.PENDING,
+      TradieInvoiceInboxStatus.HELD,
+    );
+  }
   return { projectId: entry.projectId };
 }
 
