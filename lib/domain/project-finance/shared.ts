@@ -89,25 +89,6 @@ export function requireTax(
   return taxCents;
 }
 
-/**
- * Bump a row's version, refusing when it moved since the caller read it. The
- * update and the check are one statement, so two tabs cannot both pass.
- */
-export async function claimVersion(
-  update: (args: {
-    where: { id: string; version: number };
-    data: { version: { increment: number } };
-  }) => Promise<{ count: number }>,
-  id: string,
-  expected: number,
-): Promise<void> {
-  const result = await update({
-    data: { version: { increment: 1 } },
-    where: { id, version: expected },
-  });
-  if (result.count !== 1) throw new DomainStaleVersionError();
-}
-
 export type CommitmentRow = Prisma.ProjectCommitmentGetPayload<object>;
 
 function isUniqueViolation(error: unknown): boolean {

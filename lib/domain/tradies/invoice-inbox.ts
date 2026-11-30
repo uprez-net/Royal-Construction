@@ -19,7 +19,7 @@ import {
   requireAdminPrincipal,
   type DomainPrincipal,
 } from "../principal";
-import { toCents, type Cents } from "./billing-rules";
+import { toCents } from "./billing-rules";
 import { TRADIE_INVOICE_DOCUMENT_TYPES } from "./invoice-document-files";
 import { placeTradieInvoice } from "./invoices";
 import { extractTradieRefToken } from "./reply-reference";
@@ -500,29 +500,6 @@ export async function holdEmailedTradieInvoice(
   return { projectId: entry.projectId };
 }
 
-/** An emailed invoice waiting for the office, as the Financials tab shows it. */
-export type EmailedTradieInvoice = {
-  readonly id: string;
-  readonly tradieId: string;
-  readonly tradieName: string;
-  readonly scheduleId: string | null;
-  readonly fromAddress: string;
-  readonly subject: string;
-  /** ISO. */
-  readonly receivedAt: string;
-  readonly documentUrl: string;
-  readonly documentName: string;
-  readonly invoiceNumber: string | null;
-  /** YYYY-MM-DD. */
-  readonly issuedDate: string | null;
-  readonly dueDate: string | null;
-  readonly subTotalCents: Cents | null;
-  readonly totalTaxCents: Cents | null;
-  readonly totalCents: Cents | null;
-};
-
-const ymd = (date: Date | null) => date?.toISOString().slice(0, 10) ?? null;
-
 /** How long an emailed invoice may wait before the office is nudged, and how often after. */
 export const STALE_INVOICE_REMIND_EVERY_DAYS = 3;
 
@@ -635,48 +612,4 @@ export async function nudgeStaleInvoices(
     if (!sent) failed += 1;
   }
   return { failed, reminded: due.length - failed };
-}
-
-/** The project's emailed invoices still waiting for the office, oldest first. */
-export async function listPendingEmailedInvoices(
-  projectId: string,
-  db: DomainDb,
-): Promise<EmailedTradieInvoice[]> {
-  const rows = await db.tradieInvoiceInbox.findMany({
-    orderBy: { receivedAt: "asc" },
-    select: {
-      documentName: true,
-      documentUrl: true,
-      dueDate: true,
-      fromAddress: true,
-      id: true,
-      invoiceNumber: true,
-      issuedDate: true,
-      receivedAt: true,
-      scheduleId: true,
-      subTotal: true,
-      subject: true,
-      total: true,
-      totalTax: true,
-      tradie: { select: { id: true, name: true } },
-    },
-    where: { projectId, status: TradieInvoiceInboxStatus.PENDING },
-  });
-  return rows.map((row) => ({
-    documentName: row.documentName,
-    documentUrl: row.documentUrl,
-    dueDate: ymd(row.dueDate),
-    fromAddress: row.fromAddress,
-    id: row.id,
-    invoiceNumber: row.invoiceNumber,
-    issuedDate: ymd(row.issuedDate),
-    receivedAt: row.receivedAt.toISOString(),
-    scheduleId: row.scheduleId,
-    subTotalCents: row.subTotal === null ? null : toCents(row.subTotal),
-    subject: row.subject,
-    totalCents: row.total === null ? null : toCents(row.total),
-    totalTaxCents: row.totalTax === null ? null : toCents(row.totalTax),
-    tradieId: row.tradie.id,
-    tradieName: row.tradie.name,
-  }));
 }

@@ -1,8 +1,13 @@
-import { InvoiceStatus, type LeadStage } from "@prisma/client";
+import type { LeadStage } from "@prisma/client";
 
-import { sydneyMidnightIn, sydneyToday } from "@/lib/dates/sydney";
+import {
+  sydneyMidnightIn,
+  sydneyStartOfDay,
+  sydneyToday,
+} from "@/lib/dates/sydney";
 
 import type { DomainDb } from "../../db";
+import { getProjectFinanceOverview } from "../../project-finance/overview";
 import {
   canSeeProjectFinancials,
   projectReadScope,
@@ -11,7 +16,6 @@ import { normalizeKeyword } from "../../agent-context/keywords";
 import { searchOffers } from "../../offers/queries";
 import type { EmbeddingPort } from "../../ports/embedding";
 import { searchLeads } from "../../leads/queries";
-import { getProjectFinancials } from "../../projects/financials";
 import { listProjectsForLookup } from "../../projects/queries";
 import type { UserPrincipal } from "../../principal";
 import { toCents } from "../../tradies/billing-rules";
@@ -198,40 +202,57 @@ export async function projectFinancials(
   principal: UserPrincipal,
   words: string,
   db: DomainDb,
+  now: Date,
   ports: VoiceLookupPorts = {},
 ): Promise<VoiceLookupResult> {
   const match = await oneProject(principal, words, db, ports);
   if ("text" in match) return match;
-  // Admin-only, enforced by the app's own rule inside getProjectFinancials.
-  const [financials, claims] = await Promise.all([
-    getProjectFinancials(principal, { projectId: match.id }, db),
-    db.invoice.findMany({
-      select: { amountDue: true, amountPaid: true, id: true, total: true },
-      where: {
-        projectId: match.id,
-        status: {
-          in: [
-            InvoiceStatus.AUTHORISED,
-            InvoiceStatus.PAID,
-            InvoiceStatus.SUBMITTED,
-          ],
-        },
-      },
-    }),
-  ]);
-  const totals = financials.totals;
-  const claimed = claims.reduce((sum, c) => sum + toCents(c.total), 0);
-  const paid = claims.reduce((sum, c) => sum + toCents(c.amountPaid), 0);
-  const due = claims.reduce((sum, c) => sum + toCents(c.amountDue), 0);
+  // The Financials section's own read, so the office rule
+  // (`canSeeProjectFinancials`) and every figure are the screen's.
+  const overview = await getProjectFinanceOverview(
+    principal,
+    { now, projectId: match.id },
+    db,
+  );
+  const { kpis, bills } = overview;
+  const claims = overview.contract.stages.flatMap((stage) =>
+    stage.claim ? [stage.claim] : [],
+  );
+  const clientIn = overview.cash.events.filter(
+    (event) => event.group === "CLIENT" && event.direction === "IN",
+  );
+  const incOf = (event: (typeof clientIn)[number]) =>
+    event.exCents + (event.taxCents ?? 0);
+  const received = clientIn
+    .filter((event) => event.actual)
+    .reduce((sum, event) => sum + incOf(event), 0);
+  const owed = clientIn.filter(
+    (event) => event.status === "CLAIMED" || event.status === "OVERDUE",
+  );
+  const owedCents = owed.reduce((sum, event) => sum + incOf(event), 0);
+  const overdue = owed.filter((event) => event.status === "OVERDUE").length;
+  const low = kpis.lowest.inc;
+  const lowFrom = low ? overview.cash.grid.columns[low.column]?.start : null;
   return answer(
     [
-      `${field(match.name)} — figures ex GST unless said otherwise:`,
-      `Contract value: ${spokenDollars(totals.tenderCents)}.`,
-      `Trade costs quoted: ${spokenDollars(totals.quotedCents)}${totals.quoteMissing ? " (some bookings have no price yet)" : ""}; invoiced so far: ${spokenDollars(totals.invoicedCents)}.`,
-      `Forecast profit: ${spokenDollars(totals.forecastProfitCents)}${totals.forecastPercent === null ? "" : ` (${Math.round(totals.forecastPercent)}%)`}.`,
-      claims.length
-        ? `Client progress claims (inc GST): ${claims.length} issued totalling ${spokenDollars(claimed)}; paid ${spokenDollars(paid)}; outstanding ${spokenDollars(due)}.`
-        : "No client progress claims issued yet.",
+      `${field(match.name)} — contract and profit ex GST, cash inc GST:`,
+      `Contract value: ${spokenDollars(kpis.contract.exCents)}${kpis.contract.variationCount ? `, including ${kpis.contract.variationCount} variation${kpis.contract.variationCount === 1 ? "" : "s"}` : ""}.`,
+      `Costs committed: ${spokenDollars(kpis.committed.agreedCents)}${kpis.committed.amountMissingCount ? ` (${kpis.committed.amountMissingCount} with no amount entered yet)` : ""}.`,
+      `Forecast profit: ${spokenDollars(kpis.profit.profitCents)}${kpis.profit.percent === null ? "" : ` (${Math.round(kpis.profit.percent)}%)`}.`,
+      `Client payments received: ${spokenDollars(received)}; claimed and not yet paid: ${spokenDollars(owedCents)}${overdue ? `, ${overdue} overdue` : ""}.`,
+      kpis.cashToday.kind === "BANK"
+        ? `Cash at bank today: ${spokenDollars(kpis.cashToday.cents)}.`
+        : `Net cash to date: ${spokenDollars(kpis.cashToday.cents)}.`,
+      ...(low && low.fundingGapCents > 0
+        ? [
+            `Funding gap: ${spokenDollars(low.fundingGapCents)} at the lowest point${lowFrom ? `, in the period from ${spokenDate(sydneyStartOfDay(lowFrom), now)}` : ""}.`,
+          ]
+        : []),
+      ...(bills.pendingCount
+        ? [
+            `${bills.pendingCount} tradie bill${bills.pendingCount === 1 ? "" : "s"} waiting for approval.`,
+          ]
+        : []),
     ],
     [`project:${match.id}`, ...claims.map((c) => `invoice:${c.id}`)],
   );

@@ -112,8 +112,3 @@ export function Money({
     </span>
   );
 }
-
-/** Green for money in hand or ahead, red for money short. Sign says the same. */
-export function balanceToneClass(cents: number): string {
-  return cents < 0 ? "text-destructive-ink" : "text-foreground";
-}

@@ -27,8 +27,6 @@ import { authorizeProjectFinancials } from "../access/projects";
 import { readHbcfClaimDocuments } from "../insurance/hbcf-claims";
 import { CLIENT_PAYMENT_TERMS_DAYS } from "../invoices/stage-creation";
 import type { DomainPrincipal } from "../principal";
-import { resolveStagePrices } from "../projects/financial-report";
-import { stageCommercials } from "../projects/financials";
 import {
   bookingPrice,
   isCommittedBooking,
@@ -65,6 +63,7 @@ import {
   type StageForecast,
 } from "./forecast-dates";
 import { HBCF_COMMITMENT_KEY, tradeCommitmentKey } from "./keys";
+import { resolveStagePrices, stageCommercials } from "./stage-prices";
 
 // The Financials section's one read. Everything the four views, the summary
 // band and the integrity checks show comes from the event set built here, in

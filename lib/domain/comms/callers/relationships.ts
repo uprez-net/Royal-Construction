@@ -26,7 +26,7 @@ const NOT_THIS_CALLER =
  *
  * Not a blind conversion: the user is read again, must still hold exactly the
  * role the call resolved to, and must still have the carrier-provided number
- * on their record. Only then do `projectManageScope`, `getProjectFinancials`
+ * on their record. Only then do `projectManageScope`, `getProjectFinanceOverview`
  * and the rest apply to them exactly as they would in the app.
  */
 export async function currentVoiceStaff(

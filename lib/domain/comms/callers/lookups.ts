@@ -25,7 +25,7 @@ import { currentVoiceStaff } from "./relationships";
 //
 // A catalogue, not a query language: each entry is one purpose-specific read
 // with a bounded, speakable answer, built on the domain's own reads
-// (`listProjectsForLookup`, `getProjectFinancials`, `searchLeads`,
+// (`listProjectsForLookup`, `getProjectFinanceOverview`, `searchLeads`,
 // `searchTradies`) so the scope and the Admin-only financial rule (#158) are
 // the app's, not a copy. Records are found by the words the caller used and
 // resolved in the database — never by an id the model supplies. Nothing here
@@ -106,7 +106,7 @@ export const VOICE_LOOKUPS: readonly VoiceLookupDefinition[] = [
   {
     classes: ["admin"],
     description:
-      "A project's money: contract value, trade costs quoted and invoiced, forecast profit, and the client's progress claims paid and outstanding.",
+      "A project's money, as its Financials section shows it: contract value, costs committed, forecast profit, client payments received and outstanding, cash today, any funding gap, and tradie bills waiting for approval.",
     name: "project_financials",
     parameters: {
       additionalProperties: false,
@@ -257,7 +257,7 @@ export async function runVoiceLookup(
     request.name === "project_status"
       ? await projectStatus(principal, request.project, db, now, ports)
       : request.name === "project_financials"
-        ? await projectFinancials(principal, request.project, db, ports)
+        ? await projectFinancials(principal, request.project, db, now, ports)
         : request.name === "lead_summary"
           ? await leadSummary(principal, request.lead, db, now, ports)
           : request.name === "offer_status"

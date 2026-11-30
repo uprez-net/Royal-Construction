@@ -56,10 +56,6 @@ export function laterDay(a: DayKey, b: DayKey): DayKey {
   return a >= b ? a : b;
 }
 
-export function earlierDay(a: DayKey, b: DayKey): DayKey {
-  return a <= b ? a : b;
-}
-
 /** Whole days from `from` to `to`; negative when `to` is earlier. */
 export function daysBetween(from: DayKey, to: DayKey): number {
   return Math.round((utc(to).getTime() - utc(from).getTime()) / 86_400_000);

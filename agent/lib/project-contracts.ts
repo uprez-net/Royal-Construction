@@ -191,7 +191,7 @@ export const createMilestoneInputSchema = z.object({
 
 /**
  * Reprice one activity. Both figures are dollars ex GST, before variations —
- * the `price` get_project_financials returns for the activity — and the
+ * the milestone `budget` get_project returns for the activity — and the
  * expected one is the figure just read, so a price that moved in between is
  * refused instead of overwritten.
  */
