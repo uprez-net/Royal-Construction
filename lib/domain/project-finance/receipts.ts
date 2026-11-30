@@ -40,7 +40,16 @@ export async function recordClientReceipt(
     );
   }
   const reference = input.reference?.trim() || null;
-  // The same money typed twice -- a double click, or two tabs -- is one receipt.
+  // The same money typed twice -- a double click, or two tabs -- is one
+  // receipt. Two transfers of the same amount on the same day are told apart
+  // by their reference. The partial unique index on the same fields
+  // (ClientReceipt_one_live_receipt) holds when two saves race this check.
+  const alreadyRecorded = new DomainValidationError(
+    reference
+      ? "That receipt is already recorded for this stage on that day, with that reference."
+      : "That receipt is already recorded for this stage on that day. If it is a second transfer, give its reference.",
+    "amount",
+  );
   const twin = await db.clientReceipt.findFirst({
     select: { id: true },
     where: {
@@ -48,25 +57,29 @@ export async function recordClientReceipt(
       projectId: input.projectId,
       projectStage: input.stage,
       receivedDate,
+      reference,
       voidedAt: null,
     },
   });
-  if (twin) {
-    throw new DomainValidationError(
-      "That receipt is already recorded for this stage on that day.",
-      "amount",
-    );
+  if (twin) throw alreadyRecorded;
+  let receipt;
+  try {
+    receipt = await db.clientReceipt.create({
+      data: {
+        amount: decimal(amountCents),
+        projectId: input.projectId,
+        projectStage: input.stage,
+        receivedDate,
+        recordedById: attributionUserId(principal),
+        reference,
+      },
+    });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "P2002") {
+      throw alreadyRecorded;
+    }
+    throw error;
   }
-  const receipt = await db.clientReceipt.create({
-    data: {
-      amount: decimal(amountCents),
-      projectId: input.projectId,
-      projectStage: input.stage,
-      receivedDate,
-      recordedById: attributionUserId(principal),
-      reference,
-    },
-  });
   await recordFinancialAudit(
     principal,
     {

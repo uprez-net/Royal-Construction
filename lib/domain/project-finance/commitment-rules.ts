@@ -310,47 +310,74 @@ function planLines(
   // No plan typed: each booking's unbilled price falls on the day it ends.
   // A tradie often bills one claim across several bookings -- claim 1 covers
   // the frames and part of the roof -- so what a bill charged beyond its own
-  // booking's price is taken off the later bookings, in date order, exactly
-  // as a bill consumes a typed plan. Without it the roof would be forecast at
-  // its full price and the money counted twice.
-  let excess = sum(input.bookings, (booking) =>
-    Math.max(0, booking.invoicedCents - booking.agreedCents),
-  );
-  const lines: PlanLine[] = [...input.bookings]
-    .sort((a, b) => a.endDay.localeCompare(b.endDay))
-    .filter((booking) => booking.agreedCents > booking.invoicedCents)
-    .map((booking) => {
-      const unbilled = booking.agreedCents - booking.invoicedCents;
-      const taken = Math.min(excess, unbilled);
-      excess -= taken;
-      const open = unbilled - taken;
-      return {
-        amountCents: booking.agreedCents,
-        consumedCents: booking.agreedCents - open,
-        day: booking.endDay,
-        description: booking.milestoneName
-          ? `${booking.milestoneName} (from the booking)`
-          : "From the booking",
-        id: `booking:${booking.id}`,
-        planId: null,
-        remainingCents: open,
-        remainingTaxCents:
-          booking.agreedCents > 0
-            ? proportion(booking.gstCents, open, booking.agreedCents)
-            : null,
-        source: "BOOKING" as const,
-        version: null,
-      };
-    })
-    .filter((line) => line.remainingCents > 0);
-  // Approved changes beyond the bookings' own prices land with the last one.
+  // booking's price is taken off the bookings that end after it, in date
+  // order, exactly as a bill consumes a typed plan. Without it the roof would
+  // be forecast at its full price and the money counted twice. An excess is
+  // never taken off a booking that ended before its own: that work's claim
+  // is still to come.
+  let excess = 0;
+  const lines: PlanLine[] = [];
+  for (const booking of [...input.bookings].sort((a, b) =>
+    a.endDay.localeCompare(b.endDay),
+  )) {
+    const unbilled = Math.max(0, booking.agreedCents - booking.invoicedCents);
+    const taken = Math.min(excess, unbilled);
+    excess -= taken;
+    excess += Math.max(0, booking.invoicedCents - booking.agreedCents);
+    const open = unbilled - taken;
+    if (open <= 0) continue;
+    lines.push({
+      amountCents: booking.agreedCents,
+      consumedCents: booking.agreedCents - open,
+      day: booking.endDay,
+      description: booking.milestoneName
+        ? `${booking.milestoneName} (from the booking)`
+        : "From the booking",
+      id: `booking:${booking.id}`,
+      planId: null,
+      remainingCents: open,
+      remainingTaxCents:
+        booking.agreedCents > 0
+          ? proportion(booking.gstCents, open, booking.agreedCents)
+          : null,
+      source: "BOOKING" as const,
+      version: null,
+    });
+  }
   const covered = sum(lines, (line) => line.remainingCents);
   const extra = agreedCents - billedCents - covered;
+  // What is left of `extra` once any excess no later booking absorbed is put
+  // back is the approved changes' net effect.
+  if (extra + excess < 0) {
+    // Approved reductions take the bookings' unbilled prices down, the last
+    // one first: a $1,000 booking less a $200 reduction is $800 to come.
+    let reduce = -(extra + excess);
+    for (let index = lines.length - 1; index >= 0 && reduce > 0; index--) {
+      const line = lines[index];
+      const cut = Math.min(reduce, line.remainingCents);
+      reduce -= cut;
+      const open = line.remainingCents - cut;
+      lines[index] = {
+        ...line,
+        consumedCents: line.amountCents - open,
+        remainingCents: open,
+        remainingTaxCents:
+          line.remainingTaxCents === null || line.remainingCents === 0
+            ? line.remainingTaxCents
+            : proportion(line.remainingTaxCents, open, line.remainingCents),
+      };
+    }
+  }
+  // Approved changes beyond the bookings' own prices land with the last one,
+  // carrying the tax the changes state on the part still unbilled.
   const lastDay = [...input.bookings]
     .map((b) => b.endDay)
     .sort()
     .at(-1);
   if (extra > 0 && lastDay) {
+    const approved = input.changes.filter((c) => c.status === "APPROVED");
+    const changesCents = sum(approved, (c) => c.amountCents);
+    const changesTaxCents = sum(approved, (c) => c.taxCents);
     lines.push({
       amountCents: extra,
       consumedCents: 0,
@@ -359,12 +386,17 @@ function planLines(
       id: "changes",
       planId: null,
       remainingCents: extra,
-      remainingTaxCents: null,
+      remainingTaxCents:
+        changesCents > 0
+          ? proportion(changesTaxCents, extra, changesCents)
+          : null,
       source: "CHANGES",
       version: null,
     });
   }
-  return lines.sort((a, b) => a.day.localeCompare(b.day));
+  return lines
+    .filter((line) => line.remainingCents > 0)
+    .sort((a, b) => a.day.localeCompare(b.day));
 }
 
 const dollars = (cents: Cents) =>

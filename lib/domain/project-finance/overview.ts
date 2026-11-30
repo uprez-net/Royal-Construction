@@ -40,6 +40,7 @@ import { BAS_ROW_KEY, basEvents, type BasSettings } from "./bas";
 import { addDays, dayKey, type DayKey } from "./calendar";
 import { loadCompanyFinanceForOverview } from "./company-finance";
 import {
+  billEvents,
   buildCashGrid,
   cashToday,
   clientEvents,
@@ -85,6 +86,8 @@ import { resolveStagePrices, stageCommercials } from "./stage-prices";
 // figure is the kind of wrong number nobody notices until it matters.
 
 const DEFAULT_TIME_ZONE = "Australia/Sydney";
+/** The cash row for recorded tradie bills not yet matched to a package. */
+const UNALLOCATED_ROW_KEY = "unallocated-bills";
 const cents = (value: { toString(): string } | null | undefined) =>
   value === null || value === undefined ? null : toCents(value);
 
@@ -315,6 +318,15 @@ export type ProjectFinanceOverview = {
       readonly stagesExCents: Cents;
       readonly variationsExCents: Cents;
       readonly variationCount: number;
+      /**
+       * What the client still owes on approved chargeable variations, inc GST
+       * where each states its tax, less what has been paid.
+       */
+      readonly variationsOutstanding: {
+        readonly cents: Cents;
+        /** Some of it states no tax and is counted ex GST. */
+        readonly taxUnknown: boolean;
+      };
       readonly stagesFromContract: number;
     };
     readonly committed: {
@@ -736,7 +748,9 @@ export async function getProjectFinanceOverview(
   const paymentStages = commercials.ok
     ? commercials.value?.paymentStages
     : undefined;
-  const gstIncluded = Boolean(commercials.ok && commercials.value?.gstIncluded);
+  const gstIncluded = Boolean(
+    commercials.ok ? commercials.value?.gstIncluded : commercials.gstIncluded,
+  );
   const prices = resolveStagePrices({
     gstIncluded,
     paymentStages,
@@ -799,15 +813,21 @@ export async function getProjectFinanceOverview(
       const total = cents(v.invoiceTotal);
       const tax = cents(v.invoiceTax);
       const approvedDay = day(v.approvedDate ?? v.requestedDate)!;
+      // Raised on Xero, and not since voided or deleted there. A PAID one
+      // was raised.
+      const claimed =
+        Boolean(v.xeroInvoiceId)
+        && v.invoiceStatus !== InvoiceStatus.VOIDED
+        && v.invoiceStatus !== InvoiceStatus.DELETED;
       return {
         approvedDay,
         // Issued on Xero with the client terms every claim carries.
-        dueDay: v.xeroInvoiceId
+        dueDay: claimed
           ? addDays(approvedDay, CLIENT_PAYMENT_TERMS_DAYS)
           : null,
         exCents: total !== null && tax !== null ? total - tax : exCents,
         id: v.id,
-        invoiced: Boolean(v.xeroInvoiceId),
+        invoiced: claimed,
         label:
           `Variation ${v.number ? `V-${String(v.number).padStart(3, "0")}` : ""}`.trim(),
         paidCents: cents(v.invoiceAmountPaid) ?? 0,
@@ -1135,6 +1155,27 @@ export async function getProjectFinanceOverview(
         asOf,
       ),
     );
+  }
+  // A recorded tradie bill no booking holds yet still moves money: it sits
+  // in a row of its own until it is matched, then only under its package.
+  const unallocatedEvents = billEvents(
+    countedInvoices.filter((invoice) => !invoice.scheduleId).map(tradieBill),
+    {
+      asOf,
+      commitmentKey: null,
+      group: "TRADE",
+      rowKey: UNALLOCATED_ROW_KEY,
+    },
+  );
+  if (unallocatedEvents.length > 0) {
+    rows.push({
+      commitmentKey: null,
+      group: "TRADE",
+      key: UNALLOCATED_ROW_KEY,
+      label: "Tradie bills not matched to a package",
+      stage: null,
+    });
+    events.push(...unallocatedEvents);
   }
 
   // ---- company allocations: BAS and overheads ------------------------------
@@ -1506,17 +1547,10 @@ export async function getProjectFinanceOverview(
     let allowance: FinanceMaterial["allowance"] = null;
     if (material.allowanceType && allowanceCents !== null) {
       const basis = material.allowanceTaxBasis ?? "EX_GST";
-      let actualCents: Cents | null = totalCents;
-      if (basis === "INC_GST") {
-        const rate =
-          commitment
-          && commitment.figures.agreedTaxCents !== null
-          && commitment.figures.agreedCents > 0
-            ? commitment.figures.agreedTaxCents / commitment.figures.agreedCents
-            : null;
-        actualCents =
-          rate === null ? null : Math.round(totalCents * (1 + rate));
-      }
+      // The item's cost is recorded ex GST and states no tax of its own. An
+      // inc GST allowance is not compared at another item's (or the order's
+      // blended) rate: the difference is left unknown.
+      const actualCents: Cents | null = basis === "INC_GST" ? null : totalCents;
       allowance = {
         actualCents,
         cents: allowanceCents,
@@ -1725,7 +1759,8 @@ export async function getProjectFinanceOverview(
       cents: unallocatedCents,
       code: "UNALLOCATED",
       count: unallocated.length,
-      detail: "Bills known to be this project's but not matched to a package.",
+      detail:
+        "Bills known to be this project's but not matched to a package. Their cash shows in a row of its own until they are matched.",
       label: unallocated.length
         ? `${unallocated.length} bill${unallocated.length === 1 ? "" : "s"} unmatched · ${dollars(unallocatedCents)}`
         : "Every recorded bill is matched",
@@ -1918,6 +1953,18 @@ export async function getProjectFinanceOverview(
         stagesFromContract: stageInputs.filter((s) => s.fromContract).length,
         variationCount: variationInputs.length,
         variationsExCents,
+        variationsOutstanding: {
+          cents: variationInputs.reduce(
+            (t, v) =>
+              t + Math.max(0, v.exCents + (v.taxCents ?? 0) - v.paidCents),
+            0,
+          ),
+          taxUnknown: variationInputs.some(
+            (v) =>
+              v.taxCents === null
+              && v.exCents + (v.taxCents ?? 0) > v.paidCents,
+          ),
+        },
       },
       lowest: {
         ex: lowestPoint(grid, events, "EX_GST"),

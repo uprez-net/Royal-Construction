@@ -5451,6 +5451,10 @@ model ClientReceipt {
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
   @@index([projectId])
+  // NOTE: one live receipt per project, stage, amount, day and reference is
+  // enforced via a partial unique index (ClientReceipt_one_live_receipt,
+  // WHERE voidedAt IS NULL, NULLS NOT DISTINCT) in migration
+  // 20261202090000_client_receipt_one_live. Prisma cannot express it here.
 }
 
 /// Every money-related change on a project: who, when, through what, and the

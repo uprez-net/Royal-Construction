@@ -65,7 +65,7 @@ export function stageCommercials(
   requirements: unknown,
 ):
   | { ok: true; value: z.infer<typeof stageCommercialsSchema> | null }
-  | { ok: false } {
+  | { ok: false; gstIncluded: boolean | null } {
   const commercials =
     requirements && typeof requirements === "object"
       ? (requirements as { commercialsAndClaims?: unknown })
@@ -75,5 +75,12 @@ export function stageCommercials(
     return { ok: true, value: null };
   }
   const parsed = stageCommercialsSchema.safeParse(commercials);
-  return parsed.success ? { ok: true, value: parsed.data } : { ok: false };
+  if (parsed.success) return { ok: true, value: parsed.data };
+  // A malformed schedule falls back to the standard one, but whether the
+  // contract sum includes GST is read on its own: the stage invoice reads it
+  // regardless, and the ex GST conversion must agree with it.
+  const gst = stageCommercialsSchema.shape.gstIncluded.safeParse(
+    (commercials as { gstIncluded?: unknown }).gstIncluded,
+  );
+  return { gstIncluded: gst.success ? (gst.data ?? null) : null, ok: false };
 }

@@ -854,17 +854,21 @@ function AllowanceEmailDialog({
   });
 
   async function send() {
-    if (!material || busy) return;
+    if (!material || busy || !preview.data) return;
     setBusy(true);
     setError(null);
     try {
+      // Sent only as previewed: the server refuses it if the item changed
+      // since, and the same key keeps a retry from sending twice.
       const result = await sendAllowanceEmailAction({
         attemptKey: keys.current(material.id),
         materialId: material.id,
+        materialVersion: preview.data.materialVersion,
         projectId,
       });
       if (!result.ok) {
         setError(result.error);
+        if (result.code === "domain_stale_version") void preview.refetch();
         return;
       }
       keys.rotate(material.id);

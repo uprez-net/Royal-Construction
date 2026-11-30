@@ -47,6 +47,16 @@ function lowest(
   };
 }
 
+/**
+ * "inc GST", unless some money counted states no tax: that part is counted
+ * without any, and calling the whole figure inc GST would overstate it.
+ */
+function cashBasis(cash: ProjectFinanceOverview["kpis"]["cashToday"]): string {
+  return cash.taxUnknown
+    ? "inc GST where its source states the tax (some money counted states none and is included ex GST)"
+    : "inc GST";
+}
+
 /** One paragraph the orchestrator can answer "how is job X tracking?" with. */
 export function projectFinancialsSummary(
   overview: ProjectFinanceOverview,
@@ -63,8 +73,8 @@ export function projectFinancialsSummary(
     `committed ${dollars(kpis.committed.agreedCents)} across ${kpis.committed.count} cost${kpis.committed.count === 1 ? "" : "s"},`,
     `forecast ${signed(kpis.profit.profitCents, kpis.profit.percent)} ex GST.`,
     cash.kind === "BANK"
-      ? `Cash at bank today ${dollars(cash.cents)} inc GST.`
-      : `Net cash to date ${dollars(cash.cents)} inc GST (money in less money out; no opening balance recorded).`,
+      ? `Cash at bank today ${dollars(cash.cents)} ${cashBasis(cash)}.`
+      : `Net cash to date ${dollars(cash.cents)} ${cashBasis(cash)} (money in less money out; no opening balance recorded).`,
   ];
   if (low && low.fundingGapCents > 0) {
     const from = periodStarting(overview, low.column);
@@ -83,6 +93,9 @@ export function projectFinancialsSummary(
 /** The envelope's `data`: the overview, in dollars, bounded. */
 export function projectFinancialsData(overview: ProjectFinanceOverview) {
   const { kpis, contract, bills } = overview;
+  const materialsNeedingAttention = overview.materials.filter(
+    (m) => m.duplicateRisk || (m.allowance?.varianceCents ?? 0) !== 0,
+  );
   const upcoming = overview.cash.events
     .filter((event) => !event.actual && event.day >= overview.asOf)
     .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0))
@@ -99,6 +112,11 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
       stagesExGst: dollars(kpis.contract.stagesExCents),
       variationsExGst: dollars(kpis.contract.variationsExCents),
       variationCount: kpis.contract.variationCount,
+      // Still owed by the client on approved chargeable variations, less
+      // what has been paid.
+      variationsOutstanding: kpis.contract.variationsOutstanding.taxUnknown
+        ? `${dollars(kpis.contract.variationsOutstanding.cents)} (inc GST where stated; some states no tax and is counted ex GST)`
+        : `${dollars(kpis.contract.variationsOutstanding.cents)} inc GST`,
       claimScheduleReadable: contract.readable,
       stages: contract.stages.map((stage) => ({
         stage: stage.label,
@@ -152,6 +170,7 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
             : "net of money actually received and paid; no opening balance recorded",
         incGst: dollars(kpis.cashToday.cents),
         exGst: dollars(kpis.cashToday.exCents),
+        taxNotStatedOnSome: kpis.cashToday.taxUnknown,
       },
       lowestPoint: {
         incGst: lowest(overview, kpis.lowest.inc),
@@ -208,6 +227,7 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
         readConfidence: item.confidence.level,
         possibleDuplicate: item.duplicates.length > 0,
       })),
+      unmatchedNotListed: Math.max(0, bills.unallocated.length - LIST_LIMIT),
       unmatched: bills.unallocated.slice(0, LIST_LIMIT).map((bill) => ({
         tradie: bill.tradieName,
         invoiceNumber: bill.invoiceNumber,
@@ -221,10 +241,11 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
       orderedExGst: dollars(overview.materialSummary.orderedCents),
       deliveredExGst: dollars(overview.materialSummary.deliveredCents),
       allowanceVarianceNet: dollars(overview.materialSummary.netVarianceCents),
-      needsAttention: overview.materials
-        .filter(
-          (m) => m.duplicateRisk || (m.allowance?.varianceCents ?? 0) !== 0,
-        )
+      needsAttentionNotListed: Math.max(
+        0,
+        materialsNeedingAttention.length - LIST_LIMIT,
+      ),
+      needsAttention: materialsNeedingAttention
         .slice(0, LIST_LIMIT)
         .map((m) => ({
           name: m.name,

@@ -18,7 +18,7 @@ import {
 import { fileHref } from "@/lib/files/file-href";
 import type { ClientPayload } from "@/utils/validators";
 
-import { SelectField } from "./commitment-dialogs";
+import { CheckField, SelectField } from "./commitment-dialogs";
 import { useFinance } from "./finance-context";
 import { ActionDialog, MoneyField, TextField } from "./finance-dialogs";
 import { formatCents, parseCents } from "./money";
@@ -43,6 +43,9 @@ type DocumentState =
       readonly name: string;
       readonly message: string;
     };
+
+/** The fields a read of the document can fill in. */
+type ReadField = "number" | "issued" | "due" | "subTotal" | "gst";
 
 /**
  * Record a bill that came by email or on paper, against its commitment. A
@@ -73,9 +76,27 @@ export function RecordBillDialog({
   // Bumped on every new file, removal and opening, so a slow read of a file
   // already replaced cannot fill the form with the wrong bill.
   const documentRun = useRef(0);
+  // What the read put in each field, so removing the document takes back
+  // only what it filled in and nobody has changed since.
+  const fromDocument = useRef<Partial<Record<ReadField, string>>>({});
   useEffect(() => {
     documentRun.current += 1;
+    fromDocument.current = {};
   }, [open]);
+  // The fields as they stand, for a read that finishes later: a field the
+  // office changed while the document was being read is not overwritten.
+  const latest = useRef<Record<ReadField, string>>({
+    due,
+    gst,
+    issued,
+    number,
+    subTotal,
+  });
+  useEffect(() => {
+    latest.current = { due, gst, issued, number, subTotal };
+  });
+  // The overrun the office confirmed: a different amount asks again.
+  const [ackOverCents, setAckOverCents] = useState<number | null>(null);
 
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) {
@@ -91,6 +112,7 @@ export function RecordBillDialog({
       setGst("");
       setNotes("");
       setDocument({ status: "none" });
+      setAckOverCents(null);
     }
   }
 
@@ -100,6 +122,12 @@ export function RecordBillDialog({
     subTotalCents !== null && gstCents !== null
       ? subTotalCents + gstCents
       : null;
+  const left = commitment.figures.leftToBillCents;
+  const overCents =
+    subTotalCents !== null && subTotalCents > left
+      ? subTotalCents - Math.max(0, left)
+      : 0;
+  const ackOver = overCents > 0 && ackOverCents === overCents;
 
   async function chooseFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -108,6 +136,7 @@ export function RecordBillDialog({
     documentRun.current += 1;
     const runId = documentRun.current;
     const current = () => runId === documentRun.current;
+    const before = { ...latest.current };
     if (
       !(TRADIE_INVOICE_DOCUMENT_TYPES as readonly string[]).includes(file.type)
     ) {
@@ -169,26 +198,34 @@ export function RecordBillDialog({
       if (!current()) return;
       if (result.ok) {
         const fields = result.fields;
-        if (fields.invoiceNumber) {
-          setNumber(fields.invoiceNumber);
-          filled.push("invoice number");
-        }
-        if (fields.issuedDate) {
-          setIssued(fields.issuedDate);
-          filled.push("date");
-        }
-        if (fields.dueDate) {
-          setDue(fields.dueDate);
-          filled.push("due date");
-        }
-        if (fields.subTotal !== null) {
-          setSubTotal(fields.subTotal.toFixed(2));
-          filled.push("amount");
-        }
-        if (fields.totalTax !== null) {
-          setGst(fields.totalTax.toFixed(2));
-          filled.push("GST");
-        }
+        const fill = (
+          field: ReadField,
+          value: string | null,
+          set: (value: string) => void,
+          label: string,
+        ) => {
+          if (value === null || value === "") return;
+          if (latest.current[field] !== before[field]) return;
+          set(value);
+          fromDocument.current[field] = value;
+          filled.push(label);
+        };
+        fromDocument.current = {};
+        fill("number", fields.invoiceNumber, setNumber, "invoice number");
+        fill("issued", fields.issuedDate, setIssued, "date");
+        fill("due", fields.dueDate, setDue, "due date");
+        fill(
+          "subTotal",
+          fields.subTotal === null ? null : fields.subTotal.toFixed(2),
+          setSubTotal,
+          "amount",
+        );
+        fill(
+          "gst",
+          fields.totalTax === null ? null : fields.totalTax.toFixed(2),
+          setGst,
+          "GST",
+        );
         note = filled.length
           ? `Filled in the ${filled.join(", ")} from the document. Check them before saving.`
           : "Nothing could be read from the document. It is still attached; fill in the details by hand.";
@@ -219,7 +256,23 @@ export function RecordBillDialog({
     && issued !== ""
     && subTotalCents !== null
     && gstCents !== null
+    && (overCents === 0 || ackOver)
     && (!isTrade || scheduleId !== "");
+
+  /** Take back what the removed document filled in, if still as it put it. */
+  function clearFromDocument() {
+    const was = fromDocument.current;
+    if (was.number !== undefined && number === was.number) setNumber("");
+    if (was.issued !== undefined && issued === was.issued) {
+      setIssued(overview.asOf);
+    }
+    if (was.due !== undefined && due === was.due) setDue("");
+    if (was.subTotal !== undefined && subTotal === was.subTotal) {
+      setSubTotal("");
+    }
+    if (was.gst !== undefined && gst === was.gst) setGst("");
+    fromDocument.current = {};
+  }
 
   return (
     <ActionDialog
@@ -240,6 +293,7 @@ export function RecordBillDialog({
             isTrade
               ? recordPackageBillAction({
                   commitmentKey: commitment.key,
+                  confirmOverrun: ackOver || undefined,
                   document: attached,
                   fields: {
                     dueDay: due || null,
@@ -253,6 +307,7 @@ export function RecordBillDialog({
                   scheduleId,
                 })
               : recordCommitmentBillAction({
+                  confirmOverrun: ackOver || undefined,
                   document: attached,
                   dueDay: due || null,
                   invoiceNumber: number,
@@ -355,6 +410,7 @@ export function RecordBillDialog({
               className="size-7"
               onClick={() => {
                 documentRun.current += 1;
+                clearFromDocument();
                 setDocument({ status: "none" });
               }}
               aria-label="Remove the bill document"
@@ -426,6 +482,14 @@ export function RecordBillDialog({
         </div>
       </div>
       <TextField label="Notes" value={notes} onChange={setNotes} />
+      {overCents > 0 ? (
+        <CheckField
+          label={`Record ${formatCents(overCents)} over the agreed amount`}
+          checked={ackOver}
+          onChange={(checked) => setAckOverCents(checked ? overCents : null)}
+          hint={`${commitment.label}: ${formatCents(commitment.figures.agreedCents)} agreed, ${formatCents(Math.max(0, left))} left to bill. Or add the extra as a change first.`}
+        />
+      ) : null}
     </ActionDialog>
   );
 }

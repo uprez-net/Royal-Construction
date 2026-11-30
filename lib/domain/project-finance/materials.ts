@@ -21,7 +21,9 @@ import {
   sendTradieScheduleReminder,
   type TradieReminderEmailPort,
 } from "../tradies/reminders";
+import { bookingTrade } from "../tradies/request-rules";
 import { recordFinancialAudit } from "./audit";
+import { parseTradeCommitmentKey, tradeKeyOf } from "./keys";
 import {
   commitmentRow,
   dayDate,
@@ -232,9 +234,11 @@ export async function updateProjectMaterial(
       expectedDeliveryDate: checked.expectedDeliveryDate,
       milestoneId: input.milestoneId,
       name: checked.name,
-      // A new owner of its cost has not been checked against the trade
-      // price; the double-count confirmation is asked again.
+      // A new owner of its cost, or a new activity (and so a different trade
+      // package), has not been checked against the trade price; the
+      // double-count confirmation is asked again.
       ...(checked.commitmentId !== before.commitmentId
+      || (input.milestoneId ?? null) !== before.milestoneId
         ? { ownershipConfirmedAt: null, ownershipConfirmedBy: null }
         : {}),
       quantity: input.quantity,
@@ -434,6 +438,14 @@ async function allowanceOf(
   if (!material.allowanceType || material.allowanceAmount === null) {
     throw new DomainTransitionError("This item has no PC or PS allowance.");
   }
+  // The item's cost is recorded ex GST and states no tax of its own, so only
+  // an ex GST allowance can be set against it. No rate is assumed to bring an
+  // inc GST allowance onto the same basis.
+  if (material.allowanceTaxBasis === "INC_GST") {
+    throw new DomainTransitionError(
+      "This allowance is stated inc GST and the item's cost ex GST, with no tax recorded to compare them. Check the difference by hand.",
+    );
+  }
   const allowanceCents = toCents(material.allowanceAmount);
   const actualCents = toCents(material.totalCost);
   if (allowanceCents === actualCents) {
@@ -488,6 +500,8 @@ export type AllowanceCheckEmail = {
   readonly subject: string;
   readonly html: string;
   readonly scheduleId: string;
+  /** The material's version the email was written from. */
+  readonly materialVersion: number;
 };
 
 /**
@@ -511,34 +525,43 @@ export async function prepareAllowanceCheckEmail(
   );
   const commitment = material.commitmentId
     ? await db.projectCommitment.findUnique({
-        select: { kind: true, trade: true, tradieId: true },
+        select: { kind: true, sourceKey: true, trade: true, tradieId: true },
         where: { id: material.commitmentId },
       })
     : null;
+  const tradeKey = commitment?.sourceKey
+    ? parseTradeCommitmentKey(commitment.sourceKey)?.tradeKey
+    : undefined;
   if (
     !commitment
     || commitment.kind !== CommitmentKind.TRADE
     || !commitment.tradieId
+    || !tradeKey
   ) {
     throw new DomainTransitionError(
       "Only an item supplied under a tradie's package can be checked with the tradie. Raise a variation, or contact the supplier directly.",
     );
   }
-  const bookings = await db.tradieSchedule.findMany({
-    orderBy: { scheduledDate: "asc" },
-    select: {
-      id: true,
-      refToken: true,
-      status: true,
-      tradie: { select: { email: true, name: true } },
-    },
-    where: { projectId: input.projectId, tradieId: commitment.tradieId },
-  });
+  // Only the package's own bookings: the same tradie in another trade on
+  // this job is a different package and a different reference.
+  const bookings = (
+    await db.tradieSchedule.findMany({
+      orderBy: { scheduledDate: "asc" },
+      select: {
+        id: true,
+        refToken: true,
+        status: true,
+        trade: true,
+        tradie: { select: { email: true, name: true, trade: true } },
+      },
+      where: { projectId: input.projectId, tradieId: commitment.tradieId },
+    })
+  ).filter((b) => tradeKeyOf(bookingTrade(b)) === tradeKey);
   const booking =
     bookings.find((b) => isCommittedBooking(b.status)) ?? bookings[0];
   if (!booking) {
     throw new DomainTransitionError(
-      "That tradie has no booking on this project.",
+      "That tradie has no booking in this package on this project.",
     );
   }
   const to = booking.tradie.email.trim();
@@ -569,7 +592,13 @@ export async function prepareAllowanceCheckEmail(
     trade: commitment.trade ?? "your trade",
     tradieName: booking.tradie.name,
   });
-  return { html, scheduleId: booking.id, subject, to };
+  return {
+    html,
+    materialVersion: material.version,
+    scheduleId: booking.id,
+    subject,
+    to,
+  };
 }
 
 /**
@@ -583,6 +612,8 @@ export async function sendAllowanceCheckEmail(
     readonly projectId: string;
     readonly materialId: string;
     readonly attemptKey: string;
+    /** The material's version the office previewed the email from. */
+    readonly materialVersion: number;
   },
   db: DomainDb,
   send: TradieReminderEmailPort,
@@ -593,8 +624,18 @@ export async function sendAllowanceCheckEmail(
     "attemptKey",
   );
   const email = await prepareAllowanceCheckEmail(principal, input, db);
+  // The office reads the email before sending it: an item changed since then
+  // would send amounts nobody saw.
+  if (email.materialVersion !== input.materialVersion) {
+    throw new DomainStaleVersionError(
+      "This item changed after the email was previewed. Preview it again before sending.",
+      input.materialVersion,
+      email.materialVersion,
+    );
+  }
+  let sent: Awaited<ReturnType<typeof sendTradieScheduleReminder>>;
   try {
-    const sent = await sendTradieScheduleReminder(
+    sent = await sendTradieScheduleReminder(
       principal,
       {
         body: email.html,
@@ -605,20 +646,6 @@ export async function sendAllowanceCheckEmail(
       db,
       send,
     );
-    await recordFinancialAudit(
-      principal,
-      {
-        action: sent.alreadySent
-          ? "allowance.follow-up.email-replayed"
-          : "allowance.follow-up.email-sent",
-        after: { subject: email.subject, to: sent.to },
-        projectId: input.projectId,
-        recordId: input.materialId,
-        recordType: "MATERIAL",
-      },
-      db,
-    );
-    return sent;
   } catch (error) {
     await recordFinancialAudit(
       principal,
@@ -640,4 +667,27 @@ export async function sendAllowanceCheckEmail(
     );
     throw error;
   }
+  // The email went. A failure to record that is not a failed send: it is
+  // reported, and the office is told it went, so nobody sends it again.
+  try {
+    await recordFinancialAudit(
+      principal,
+      {
+        action: sent.alreadySent
+          ? "allowance.follow-up.email-replayed"
+          : "allowance.follow-up.email-sent",
+        after: { subject: email.subject, to: sent.to },
+        projectId: input.projectId,
+        recordId: input.materialId,
+        recordType: "MATERIAL",
+      },
+      db,
+    );
+  } catch (auditError) {
+    console.error(
+      `[project-finance] The allowance email for material ${input.materialId} went, but its audit row could not be written`,
+      auditError,
+    );
+  }
+  return sent;
 }

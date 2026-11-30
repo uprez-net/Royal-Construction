@@ -17,7 +17,11 @@ import type {
   IntegrityCheck,
   ProjectFinanceOverview,
 } from "@/lib/domain/project-finance/overview";
-import type { CashEvent } from "@/lib/domain/project-finance/cash-model";
+import {
+  cashToday,
+  clientEvents,
+  type CashEvent,
+} from "@/lib/domain/project-finance/cash-model";
 import type { CommitmentFigures } from "@/lib/domain/project-finance/commitment-rules";
 
 // get_project_financials reads the Financials section's overview and only
@@ -202,6 +206,7 @@ function overview(
         exCents: -500_000,
         kind: "NET",
         opening: null,
+        taxUnknown: false,
       },
       committed: {
         agreedCents: 2_000_000,
@@ -216,6 +221,7 @@ function overview(
         stagesFromContract: 6,
         variationCount: 0,
         variationsExCents: 0,
+        variationsOutstanding: { cents: 0, taxUnknown: false },
       },
       lowest: { ex: null, inc: null },
       profit: {
@@ -259,6 +265,58 @@ function overview(
 }
 
 describe("get_project_financials' report", () => {
+  test("cash with an unstated tax is not called inc GST", () => {
+    const { events } = clientEvents(
+      [],
+      [
+        {
+          approvedDay: "2026-11-01",
+          dueDay: null,
+          exCents: 10_000,
+          id: "v-unknown",
+          invoiced: true,
+          label: "V-001",
+          paidCents: 10_000,
+          paidDay: "2026-11-10",
+          taxCents: null,
+        },
+        {
+          approvedDay: "2026-11-01",
+          dueDay: null,
+          exCents: 10_000,
+          id: "v-stated",
+          invoiced: true,
+          label: "V-002",
+          paidCents: 11_000,
+          paidDay: "2026-11-10",
+          taxCents: 1000,
+        },
+      ],
+      "2026-12-01",
+    );
+    const base = overview();
+    const unknown = projectFinancialsSummary({
+      ...base,
+      kpis: { ...base.kpis, cashToday: cashToday(events, "2026-12-01", null) },
+    });
+    assert.match(
+      unknown,
+      /Net cash to date \$210\.00 inc GST where its source states the tax \(some money counted states none and is included ex GST\)/,
+    );
+    const known = projectFinancialsSummary({
+      ...base,
+      kpis: {
+        ...base.kpis,
+        cashToday: cashToday(
+          events.filter((e) => e.id !== "variation-paid:v-unknown"),
+          "2026-12-01",
+          null,
+        ),
+      },
+    });
+    assert.match(known, /Net cash to date \$110\.00 inc GST \(/);
+  });
+
   test("the summary states the overview's own figures and their GST basis", () => {
     const summary = projectFinancialsSummary(overview());
     assert.match(summary, /contract \$200,000\.00 ex GST/);

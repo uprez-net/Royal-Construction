@@ -70,7 +70,10 @@ export function requireCents(
   return value;
 }
 
-/** Tax on an amount may be zero, never more than a third of it. */
+/**
+ * Tax on an amount may be zero, never more than a third of it, and never of
+ * the opposite sign: a reduction takes GST off, it does not add it.
+ */
 export function requireTax(
   taxCents: number,
   amountCents: number,
@@ -80,6 +83,12 @@ export function requireTax(
     allowNegative: amountCents < 0,
     allowZero: true,
   });
+  if (amountCents < 0 && taxCents > 0) {
+    throw new DomainValidationError(
+      "A reduction carries no GST, or GST taken off: enter it as 0 or a negative amount.",
+      field,
+    );
+  }
   if (Math.abs(taxCents) > Math.abs(amountCents) / 3 + 100) {
     throw new DomainValidationError(
       "The tax is more than the amount could carry. Check the amount is ex GST.",

@@ -288,6 +288,7 @@ describe("commitment rules", () => {
         {
           amountPaidCents: 11_000,
           bill: { id: "invoice-1", type: "TRADIE_INVOICE" },
+          expectedPaidCents: 0,
           paidDay: "2026-11-30",
           projectId: PROJECT.id,
         },

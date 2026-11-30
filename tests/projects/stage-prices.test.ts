@@ -56,7 +56,19 @@ describe("reading the contract's claim schedule", () => {
       stageCommercials({
         commercialsAndClaims: { paymentStages: "thirty percent" },
       }),
-      { ok: false },
+      { gstIncluded: null, ok: false },
+    );
+  });
+
+  test("a malformed schedule keeps whether the contract sum includes GST", () => {
+    assert.deepEqual(
+      stageCommercials({
+        commercialsAndClaims: {
+          gstIncluded: true,
+          paymentStages: "thirty percent",
+        },
+      }),
+      { gstIncluded: true, ok: false },
     );
   });
 });

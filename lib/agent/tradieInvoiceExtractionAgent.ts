@@ -74,12 +74,18 @@ export const tradieInvoiceExtractionSchema = z.object({
         tax: amount("The GST on the line, if the line prints it."),
       }),
     )
-    .max(60)
     .default([])
     .describe(
       "Each charge line on the invoice, in order. Not the subtotal, GST or total rows. Empty if the invoice prints no separate lines.",
     ),
 });
+
+/**
+ * Lines kept for the reviewer. Not a limit on the read: a long invoice must
+ * still give its header fields, so the list is cut after it is read. The
+ * header totals are the invoice's own and are not recomputed from the lines.
+ */
+const MAX_LINE_ITEMS = 60;
 
 const SYSTEM_PROMPT = `You read supplier invoices sent to Royal Constructions, an Australian residential builder, by its tradespeople and materials suppliers.
 Extract only what is printed on the invoice. Never infer, compute or invent a value: a field that is not printed is null.
@@ -132,7 +138,11 @@ async function readInvoiceText(
     prompt: `Extract the invoice details from this OCR text of "${fileName}".\n\n<invoice>\n${text}\n</invoice>`,
     system: SYSTEM_PROMPT,
   });
-  return tradieInvoiceExtractionSchema.parse(output);
+  const reading = tradieInvoiceExtractionSchema.parse(output);
+  return {
+    ...reading,
+    lineItems: reading.lineItems.slice(0, MAX_LINE_ITEMS),
+  };
 }
 
 export const readTradieInvoiceWithAi: TradieInvoiceDocumentReader = async (

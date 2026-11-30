@@ -137,6 +137,11 @@ import { getUserByClerkIdCached } from "./user";
 
 export type ProjectFinanceResult =
   | { readonly ok: true; readonly overview: ProjectFinanceOverview }
+  /**
+   * The write committed, but the overview could not be read back. The
+   * client reads it again; it must not repeat the write.
+   */
+  | { readonly ok: true; readonly overview: null }
   | DomainActionFailure;
 
 /**
@@ -175,14 +180,24 @@ async function answer(
     const principal = await caller();
     const { projectId } = await run(principal);
     expireProject(projectId);
-    return {
-      ok: true,
-      overview: await getProjectFinanceOverview(
-        principal,
-        { projectId },
-        prisma,
-      ),
-    };
+    // The write has committed. A failure to read the figures back is not a
+    // failed write: saying so would have the office save it a second time.
+    try {
+      return {
+        ok: true,
+        overview: await getProjectFinanceOverview(
+          principal,
+          { projectId },
+          prisma,
+        ),
+      };
+    } catch (readError) {
+      console.error(
+        `[project-finance] Saved on project ${projectId}, but the overview could not be read back`,
+        readError,
+      );
+      return { ok: true, overview: null };
+    }
   } catch (error) {
     const failure = domainActionFailure(error);
     if (failure) return failure;
@@ -194,7 +209,10 @@ const storeId = () => blobStoreIdFromToken(process.env.BLOB_READ_WRITE_TOKEN);
 
 export async function fetchProjectFinanceOverview(
   projectId: string,
-): Promise<ProjectFinanceResult> {
+): Promise<
+  | { readonly ok: true; readonly overview: ProjectFinanceOverview }
+  | DomainActionFailure
+> {
   try {
     const principal = await caller();
     return {

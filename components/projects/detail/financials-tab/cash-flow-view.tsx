@@ -1081,10 +1081,14 @@ function SettingsDialog({
   const [source, setSource] = useState("");
   const [horizon, setHorizon] = useState("26");
   const [period, setPeriod] = useState<"WEEKLY" | "MONTHLY">("WEEKLY");
+  // The version the form was filled from: a save from a form opened before
+  // someone else's is refused, not written over it.
+  const [version, setVersion] = useState(settings.version);
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) {
+      setVersion(settings.version);
       setOpening(
         settings.openingBalanceCents === null
           ? ""
@@ -1097,6 +1101,8 @@ function SettingsDialog({
     }
   }
   const openingCents = parseCents(opening);
+  // Empty clears the balance on purpose; anything else must be an amount.
+  const openingInvalid = opening.trim() !== "" && openingCents === null;
   return (
     <ActionDialog
       open={open}
@@ -1104,6 +1110,7 @@ function SettingsDialog({
       title="Forecast settings"
       description="How far ahead the forecast looks, in what periods, and the project cash it starts from."
       submitLabel="Save settings"
+      disabled={openingInvalid}
       onSubmit={() =>
         run(
           () =>
@@ -1115,7 +1122,7 @@ function SettingsDialog({
                   : { cents: openingCents, day: openingDay, source },
               period,
               projectId,
-              version: settings.version,
+              version,
             }),
           "Forecast settings saved.",
         )
@@ -1152,7 +1159,12 @@ function SettingsDialog({
           label="Opening bank balance"
           value={opening}
           onChange={setOpening}
-          hint="Leave empty for net project cash flow instead of a bank balance."
+          invalid={openingInvalid}
+          hint={
+            openingInvalid
+              ? "Enter an amount, or leave it empty."
+              : "Leave empty for net project cash flow instead of a bank balance."
+          }
         />
         <TextField
           label="Balance on"

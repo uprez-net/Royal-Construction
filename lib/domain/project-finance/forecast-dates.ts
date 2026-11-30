@@ -89,7 +89,9 @@ export function forecastActivities(
           id: activity.id,
           start,
         });
-        cursor = end;
+        // An activity listed earlier can finish later: the next one still
+        // waits for it, so the cursor never moves back.
+        cursor = laterDay(cursor, end);
         break;
       }
       case MilestoneStatus.ACTIVE: {
@@ -101,7 +103,7 @@ export function forecastActivities(
           id: activity.id,
           start,
         });
-        cursor = end;
+        cursor = laterDay(cursor, end);
         break;
       }
       case MilestoneStatus.PENDING: {

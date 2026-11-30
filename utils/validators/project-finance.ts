@@ -124,10 +124,12 @@ export const commitmentBillSchema = z.object({
   projectId,
   subTotalCents: cents,
   taxCents: cents,
+  confirmOverrun: z.boolean().optional(),
 });
 
 export const packageBillSchema = z.object({
   commitmentKey: id,
+  confirmOverrun: z.boolean().optional(),
   document,
   fields: z.object({
     dueDay: optionalDay,
@@ -151,6 +153,7 @@ export const voidBillSchema = z.object({
 export const billPaymentSchema = z.object({
   amountPaidCents: cents,
   bill: z.object({ id, type: z.enum(["TRADIE_INVOICE", "COMMITMENT_BILL"]) }),
+  expectedPaidCents: cents,
   paidDay: day,
   projectId,
   reference: text(120).nullable(),
@@ -294,6 +297,7 @@ export const materialRefSchema = z.object({ materialId: id, projectId });
 export const sendAllowanceSchema = z.object({
   attemptKey: text(200).min(1),
   materialId: id,
+  materialVersion: z.number().int().nonnegative(),
   projectId,
 });
 

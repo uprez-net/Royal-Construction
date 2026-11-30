@@ -42,7 +42,13 @@ export function financeKey(projectId: string) {
 
 export type ActionOutcome =
   | { readonly ok: true }
-  | { readonly ok: false; readonly error: string; readonly field?: string };
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly field?: string;
+      /** The domain's refusal code, when the server refused it. */
+      readonly code?: string;
+    };
 
 type FinanceContextValue = {
   /**
@@ -162,9 +168,29 @@ export function FinanceProvider({
       try {
         const result = await action();
         if (!result.ok) {
-          return { error: result.error, field: result.field, ok: false };
+          // Refused because the record moved on: show the current one, so
+          // the next attempt starts from what is there now.
+          if (result.code === "domain_stale_version") {
+            void queryClient.invalidateQueries({
+              queryKey: financeKey(projectId),
+            });
+          }
+          return {
+            code: result.code,
+            error: result.error,
+            field: result.field,
+            ok: false,
+          };
         }
-        queryClient.setQueryData(financeKey(projectId), result.overview);
+        if (result.overview) {
+          queryClient.setQueryData(financeKey(projectId), result.overview);
+        } else {
+          // Saved, but the figures did not come back with it: read them
+          // again. The write itself is not repeated.
+          void queryClient.invalidateQueries({
+            queryKey: financeKey(projectId),
+          });
+        }
         if (success) toast.success(success);
         return { ok: true };
       } catch {

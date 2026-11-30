@@ -25,6 +25,7 @@ import {
   type TradieInvoiceDocument,
 } from "../tradies/invoice-document";
 import { recordFinancialAudit } from "./audit";
+import { approvedExCents } from "./commitment-rules";
 import {
   assertCommitmentVersion,
   commitmentRow,
@@ -753,6 +754,54 @@ export async function setCommitmentAllocations(
 // Bills on supplier and project-cost commitments, and payments
 // ---------------------------------------------------------------------------
 
+/** Agreed and billed on a supplier or project-cost commitment, ex GST. */
+export async function commitmentHeadroom(
+  commitmentId: string,
+  db: DomainDb,
+): Promise<{ agreedCents: number; billedCents: number }> {
+  const row = await db.projectCommitment.findUniqueOrThrow({
+    select: {
+      baseAmount: true,
+      bills: {
+        select: { subTotal: true, withheldAmount: true },
+        where: { status: CommitmentBillStatus.APPROVED },
+      },
+      changes: {
+        select: { amount: true },
+        where: { status: CommitmentChangeStatus.APPROVED },
+      },
+    },
+    where: { id: commitmentId },
+  });
+  return {
+    agreedCents:
+      (row.baseAmount === null ? 0 : toCents(row.baseAmount))
+      + row.changes.reduce((t, change) => t + toCents(change.amount), 0),
+    billedCents: row.bills.reduce(
+      (t, bill) =>
+        t
+        + approvedExCents({
+          subTotalCents: toCents(bill.subTotal),
+          withheldCents: toCents(bill.withheldAmount),
+        }),
+      0,
+    ),
+  };
+}
+
+/**
+ * A bill typed in by hand that takes its commitment past the agreed amount
+ * is refused until the office confirms it, as an emailed bill is (BILL-07).
+ */
+export function assertWithinAgreed(countedCents: number, leftCents: number) {
+  if (countedCents <= leftCents) return;
+  const over = countedCents - Math.max(0, leftCents);
+  throw new DomainValidationError(
+    `This bill takes the commitment $${(over / 100).toLocaleString("en-AU", { maximumFractionDigits: 2, minimumFractionDigits: 2 })} over its agreed amount. Record the extra as a change first, or confirm the overrun.`,
+    "confirmOverrun",
+  );
+}
+
 export type RecordCommitmentBillInput = {
   readonly projectId: string;
   readonly key: string;
@@ -764,6 +813,11 @@ export type RecordCommitmentBillInput = {
   readonly notes?: string | null;
   readonly document?: TradieInvoiceDocument | null;
   readonly documentStoreId?: string | null;
+  /**
+   * The office saw that the bill takes the commitment past its agreed amount
+   * and records it anyway.
+   */
+  readonly confirmOverrun?: boolean;
 };
 
 /**
@@ -808,6 +862,9 @@ export async function recordCommitmentBill(
   if (row.cancelledAt) {
     throw new DomainTransitionError("This commitment was withdrawn.");
   }
+  // One bill at a time on a commitment: a double-clicked Record, or two tabs,
+  // waits here for the first to commit, then finds it as a duplicate below.
+  await db.$executeRaw`SELECT 1 FROM "ProjectCommitment" WHERE "id" = ${row.id} FOR UPDATE`;
   const duplicate = await db.commitmentBill.findFirst({
     select: { id: true },
     where: {
@@ -821,6 +878,10 @@ export async function recordCommitmentBill(
       `Bill ${invoiceNumber} is already recorded on this commitment.`,
       "invoiceNumber",
     );
+  }
+  if (!input.confirmOverrun) {
+    const { agreedCents, billedCents } = await commitmentHeadroom(row.id, db);
+    assertWithinAgreed(subTotalCents, agreedCents - billedCents);
   }
   const bill = await db.commitmentBill.create({
     data: {
@@ -917,6 +978,12 @@ export type RecordBillPaymentInput = {
   };
   /** Inc GST: the total paid on the bill to date. */
   readonly amountPaidCents: number;
+  /**
+   * Inc GST: what the caller saw as paid when it opened the bill. A payment
+   * recorded since -- from another tab, or Xero -- refuses the save rather
+   * than be overwritten unseen.
+   */
+  readonly expectedPaidCents: number;
   readonly paidDay: string;
   readonly reference?: string | null;
 };
@@ -986,6 +1053,11 @@ export async function recordBillPayment(
   if (status === "VOIDED" || status === InvoiceStatus.DELETED) {
     throw new DomainTransitionError("This bill was voided.");
   }
+  if (toCents(bill.amountPaid) !== input.expectedPaidCents) {
+    throw new DomainStaleVersionError(
+      `A payment of ${(toCents(bill.amountPaid) / 100).toLocaleString("en-AU", { currency: "AUD", style: "currency" })} inc GST has been recorded on this bill since you opened it. Check it and confirm the amount paid to date again.`,
+    );
+  }
   // Only the approved part is owed: a withheld part is not paid (BILL-06).
   const payableCents =
     toCents(bill.total)
@@ -1006,13 +1078,19 @@ export async function recordBillPayment(
   ) {
     return { changed: false, projectId: input.projectId };
   }
+  // Paid in full is PAID; a payment corrected below that reopens a bill
+  // that was marked PAID.
+  const fullyPaid = paidCents === payableCents;
   const data = {
     amountPaid: decimal(paidCents),
     paidAt: paidCents > 0 ? paidAt : null,
     paymentReference: reference,
     ...(input.bill.type === "TRADIE_INVOICE"
-    && paidCents === toCents(bill.total)
-      ? { status: InvoiceStatus.PAID }
+      ? fullyPaid
+        ? { status: InvoiceStatus.PAID }
+        : bill.status === InvoiceStatus.PAID
+          ? { status: InvoiceStatus.AUTHORISED }
+          : {}
       : {}),
   };
   if (input.bill.type === "TRADIE_INVOICE") {

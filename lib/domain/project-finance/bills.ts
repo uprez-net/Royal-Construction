@@ -37,7 +37,12 @@ import {
 import { bookingTrade } from "../tradies/request-rules";
 import { recordFinancialAudit } from "./audit";
 import { approvedExCents } from "./commitment-rules";
-import { addCommitmentChange, recordCommitmentBill } from "./commitments";
+import {
+  addCommitmentChange,
+  assertWithinAgreed,
+  commitmentHeadroom,
+  recordCommitmentBill,
+} from "./commitments";
 import { parseTradeCommitmentKey, tradeKeyOf } from "./keys";
 import { inboxConfidence, type InboxFields } from "./overview";
 import {
@@ -247,41 +252,6 @@ async function packageHeadroom(
   return { agreedCents, billedCents };
 }
 
-/** Agreed and billed on a supplier or project-cost commitment. */
-async function commitmentHeadroom(
-  commitmentId: string,
-  db: DomainDb,
-): Promise<{ agreedCents: number; billedCents: number }> {
-  const row = await db.projectCommitment.findUniqueOrThrow({
-    select: {
-      baseAmount: true,
-      bills: {
-        select: { subTotal: true, withheldAmount: true },
-        where: { status: CommitmentBillStatus.APPROVED },
-      },
-      changes: {
-        select: { amount: true },
-        where: { status: CommitmentChangeStatus.APPROVED },
-      },
-    },
-    where: { id: commitmentId },
-  });
-  return {
-    agreedCents:
-      (row.baseAmount === null ? 0 : toCents(row.baseAmount))
-      + row.changes.reduce((t, change) => t + toCents(change.amount), 0),
-    billedCents: row.bills.reduce(
-      (t, bill) =>
-        t
-        + approvedExCents({
-          subTotalCents: toCents(bill.subTotal),
-          withheldCents: toCents(bill.withheldAmount),
-        }),
-      0,
-    ),
-  };
-}
-
 function storedFields(entry: {
   invoiceNumber: string | null;
   issuedDate: Date | null;
@@ -385,6 +355,18 @@ export async function approveInboxBill(
       "lines",
     );
   }
+  // The GST the change carries is the extra lines' own, where every one
+  // states it; otherwise none is assumed. It is part of the bill's GST, so it
+  // can never be more than that.
+  const extraTax = extraLines.every((line) => line.taxCents !== null)
+    ? extraLines.reduce((t, line) => t + (line.taxCents ?? 0), 0)
+    : 0;
+  if (input.raiseExtraAsChange && extraCents > 0 && extraTax > taxCents) {
+    throw new DomainValidationError(
+      "The GST on the extra lines is more than the bill's GST. Check the lines' GST against the bill.",
+      "lines",
+    );
+  }
   const withheld = input.withheld
     ? checkWithheld(input.withheld, { subTotalCents, taxCents })
     : null;
@@ -397,7 +379,28 @@ export async function approveInboxBill(
     );
   }
 
-  return db.$transaction(async (tx) => {
+  // Serializable: the look-alike and headroom checks read what other
+  // approvals write. Two approvals on one package at once -- two tabs --
+  // cannot both pass on the same headroom; the second is refused and retried.
+  try {
+    return await db.$transaction((tx) => approveInTransaction(tx), {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+    });
+  } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError
+      && error.code === "P2034"
+    ) {
+      throw new DomainStaleVersionError(
+        "Another bill on this commitment was saved at the same moment. Reload the inbox and approve again.",
+      );
+    }
+    throw error;
+  }
+
+  async function approveInTransaction(
+    tx: Prisma.TransactionClient,
+  ): Promise<ApprovedInboxBill> {
     const entry = await undecidedInboxEntry(principal, input, tx);
     if (entry.version !== input.version) {
       throw new DomainStaleVersionError(
@@ -407,10 +410,11 @@ export async function approveInboxBill(
       );
     }
 
+    // Whatever the fields are now -- first read or corrected -- if they
+    // still read as low confidence, the reviewer confirms them.
     const read = storedFields(entry);
     if (
-      !entry.extracted
-      && inboxConfidence(read).level === "LOW"
+      inboxConfidence(read).level === "LOW"
       && !input.acknowledged.lowConfidence
     ) {
       throw new DomainValidationError(
@@ -526,6 +530,8 @@ export async function approveInboxBill(
           projectId: input.projectId,
           subTotalCents,
           taxCents,
+          // Checked above, against the part counted, not withheld or raised.
+          confirmOverrun: true,
         },
         tx,
       );
@@ -587,9 +593,6 @@ export async function approveInboxBill(
         tx,
         { create: true },
       );
-      const extraTax = extraLines.every((line) => line.taxCents !== null)
-        ? extraLines.reduce((t, line) => t + (line.taxCents ?? 0), 0)
-        : 0;
       const change = await addCommitmentChange(
         principal,
         {
@@ -662,7 +665,7 @@ export async function approveInboxBill(
       projectId: input.projectId,
       withheldCents,
     };
-  });
+  }
 }
 
 /**
@@ -978,6 +981,8 @@ export async function recordPackageBill(
     readonly scheduleId: string;
     readonly fields: ReviewedBillFields;
     readonly document?: TradieInvoiceDocument | null;
+    /** The office saw the bill go past the agreed amount and records it. */
+    readonly confirmOverrun?: boolean;
   },
   db: DomainDb,
   ports: { readonly documentStoreId?: string | null } = {},
@@ -991,6 +996,15 @@ export async function recordPackageBill(
     );
   }
   await bookingInPackage({ ...input, tradieId: parsed.tradieId }, db);
+  if (!input.confirmOverrun) {
+    const { agreedCents, billedCents } = await packageHeadroom(
+      input.projectId,
+      input.commitmentKey,
+      parsed,
+      db,
+    );
+    assertWithinAgreed(input.fields.subTotalCents, agreedCents - billedCents);
+  }
   const issuedDate = dayDate(input.fields.issuedDay, "issuedDate");
   const recorded = await recordTradieInvoice(
     principal,

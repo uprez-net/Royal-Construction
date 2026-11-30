@@ -11,6 +11,7 @@ import {
 import {
   paidExGst,
   proportion,
+  type CommitmentBillInput,
   type CommitmentFigures,
   type CommitmentInput,
 } from "./commitment-rules";
@@ -170,6 +171,15 @@ const dateLabel = (day: DayKey) => {
   return `${date} ${months[month - 1]}`;
 };
 
+/**
+ * The day money that has moved is shown on when its source records no
+ * payment date: the day it was due, but never after today -- money that has
+ * already moved cannot sit in the future.
+ */
+function undatedPaymentDay(due: DayKey, asOf: DayKey): DayKey {
+  return due > asOf ? asOf : due;
+}
+
 /** Carry an unsettled event dated before today to today. */
 function settleDay(
   day: DayKey,
@@ -219,12 +229,14 @@ export function clientEvents(
     let receivedInc = 0;
     if (stage.claim && stage.claim.paidCents > 0) {
       receivedInc = stage.claim.paidCents;
-      const day = stage.claim.paidDay ?? stage.claim.dueDay;
+      // Xero gives a date only once the claim is fully paid.
+      const day =
+        stage.claim.paidDay ?? undatedPaymentDay(stage.claim.dueDay, asOf);
       events.push({
         actual: true,
         assumption: stage.claim.paidDay
           ? null
-          : "Xero records the payment but not its date: shown on the due date.",
+          : "Xero records the payment but not its date: shown on the due date, or today if that is later.",
         day,
         direction: "IN",
         exCents: exOf(receivedInc),
@@ -328,8 +340,10 @@ export function clientEvents(
         actual: true,
         assumption: variation.paidDay
           ? null
-          : "Paid in Xero; the payment date is not recorded.",
-        day: variation.paidDay ?? variation.dueDay ?? variation.approvedDay,
+          : "Paid in Xero; the payment date is not recorded. Shown on the due date, or today if that is later.",
+        day:
+          variation.paidDay
+          ?? undatedPaymentDay(variation.dueDay ?? variation.approvedDay, asOf),
         direction: "IN",
         exCents: exOf(variation.paidCents),
         group: "CLIENT",
@@ -377,21 +391,26 @@ export function commitmentGroup(input: CommitmentInput): CashGroup {
   return "PROJECT";
 }
 
-/** Money out through one commitment: its bills, then its remaining plan. */
-export function commitmentEvents(
-  input: CommitmentInput,
-  figures: CommitmentFigures,
-  label: string,
-  asOf: DayKey,
+/**
+ * Money out through recorded bills: what was paid, on its day, and what is
+ * still owed, on its due date.
+ */
+export function billEvents(
+  bills: readonly CommitmentBillInput[],
+  where: {
+    readonly group: CashGroup;
+    readonly rowKey: string;
+    readonly commitmentKey: string | null;
+    readonly asOf: DayKey;
+  },
 ): CashEvent[] {
-  const group = commitmentGroup(input);
-  const rowKey = `commitment:${input.key}`;
+  const { group, rowKey, asOf } = where;
   const events: CashEvent[] = [];
-  for (const bill of input.bills) {
+  for (const bill of bills) {
     const billType =
       bill.type === "TRADIE_INVOICE" ? "TRADIE_INVOICE" : "COMMITMENT_BILL";
     const source = {
-      commitmentKey: input.key,
+      commitmentKey: where.commitmentKey,
       id: bill.id,
       stage: null,
       type: billType,
@@ -399,12 +418,13 @@ export function commitmentEvents(
     const number = bill.invoiceNumber ?? "Bill";
     const paidEx = paidExGst(bill);
     if (bill.paidCents > 0) {
-      const day = bill.paidDay ?? bill.dueDay ?? bill.issuedDay;
+      const day =
+        bill.paidDay ?? undatedPaymentDay(bill.dueDay ?? bill.issuedDay, asOf);
       events.push({
         actual: true,
         assumption: bill.paidDay
           ? null
-          : "Payment recorded without its date: shown on the due date.",
+          : "Payment recorded without its date: shown on the due date, or today if that is later.",
         day,
         direction: "OUT",
         exCents: paidEx,
@@ -443,6 +463,24 @@ export function commitmentEvents(
       });
     }
   }
+  return events;
+}
+
+/** Money out through one commitment: its bills, then its remaining plan. */
+export function commitmentEvents(
+  input: CommitmentInput,
+  figures: CommitmentFigures,
+  label: string,
+  asOf: DayKey,
+): CashEvent[] {
+  const group = commitmentGroup(input);
+  const rowKey = `commitment:${input.key}`;
+  const events: CashEvent[] = billEvents(input.bills, {
+    asOf,
+    commitmentKey: input.key,
+    group,
+    rowKey,
+  });
   for (const line of figures.plan) {
     if (line.remainingCents <= 0) continue;
     const placed = settleDay(line.day, asOf);
@@ -558,7 +596,9 @@ export function buildCashGrid(input: {
 }): CashGrid {
   const { period, asOf } = input;
   const horizonEnd = addDays(asOf, input.horizonWeeks * 7);
-  const earliest = [input.firstDay, ...input.events.map((e) => e.day)]
+  // Never later than today: a job that has not started still shows today's
+  // period, and the horizon always has a period to end on.
+  const earliest = [input.firstDay, asOf, ...input.events.map((e) => e.day)]
     .concat(input.opening ? [input.opening.day] : [])
     .sort()[0];
 
@@ -793,6 +833,11 @@ export type CashPosition = {
   readonly cents: Cents;
   readonly exCents: Cents;
   readonly opening: CashOpening | null;
+  /**
+   * Some money counted has no stated tax: `cents` counts it ex GST, so it is
+   * not wholly an inc GST figure.
+   */
+  readonly taxUnknown: boolean;
 };
 
 /** Actual money only, to the end of the as-of day. Inc GST: it is cash. */
@@ -803,6 +848,7 @@ export function cashToday(
 ): CashPosition {
   let inc = opening?.cents ?? 0;
   let ex = opening?.cents ?? 0;
+  let taxUnknown = false;
   for (const event of events) {
     if (!event.actual || event.day > asOf || !inBalance(event, opening)) {
       continue;
@@ -810,6 +856,13 @@ export function cashToday(
     const sign = event.direction === "IN" ? 1 : -1;
     inc += sign * (event.exCents + (event.taxCents ?? 0));
     ex += sign * event.exCents;
+    taxUnknown ||= event.taxCents === null;
   }
-  return { cents: inc, exCents: ex, kind: opening ? "BANK" : "NET", opening };
+  return {
+    cents: inc,
+    exCents: ex,
+    kind: opening ? "BANK" : "NET",
+    opening,
+    taxUnknown,
+  };
 }

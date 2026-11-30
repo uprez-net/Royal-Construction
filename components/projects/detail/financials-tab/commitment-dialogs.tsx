@@ -36,7 +36,7 @@ import {
   useFinance,
 } from "./finance-context";
 import { ActionDialog, Field, MoneyField, TextField } from "./finance-dialogs";
-import { centsInput, formatCents, parseCents } from "./money";
+import { centsInput, formatCents, isBadAmount, parseCents } from "./money";
 
 type SupplyMode = keyof typeof SUPPLY_MODE_LABELS;
 
@@ -109,8 +109,6 @@ function CheckField({
 
 export { CheckField, SelectField };
 
-const ref = (c: FinanceCommitment) => ({ key: c.key, version: c.version });
-
 /** Re-run `reset` each time the dialog opens. */
 function useOnOpen(open: boolean, reset: () => void) {
   const [wasOpen, setWasOpen] = useState(open);
@@ -118,6 +116,18 @@ function useOnOpen(open: boolean, reset: () => void) {
     setWasOpen(open);
     if (open) reset();
   }
+}
+
+/**
+ * The commitment as the form was filled from it: its key, and the version
+ * read when the dialog opened. A save from a form opened before someone
+ * else's change is then refused as stale, not written over it with values
+ * nobody re-read.
+ */
+function useOpenedRef(open: boolean, commitment: FinanceCommitment) {
+  const [version, setVersion] = useState(commitment.version);
+  useOnOpen(open, () => setVersion(commitment.version));
+  return { key: commitment.key, version };
 }
 
 // ---- create and edit -----------------------------------------------------------
@@ -272,6 +282,7 @@ export function EditCommitmentDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { run, projectId } = useFinance();
+  const ref = useOpenedRef(open, commitment);
   const editableBase = commitment.source !== "BOOKINGS";
   const [description, setDescription] = useState("");
   const [supplier, setSupplier] = useState("");
@@ -292,6 +303,9 @@ export function EditCommitmentDialog({
     setReason("");
   });
   const amountCents = parseCents(amount);
+  // Typed, but not an amount: refused rather than saved as no change.
+  const amountInvalid = editableBase && isBadAmount(amount);
+  const taxInvalid = editableBase && isBadAmount(tax);
   const baseChanged =
     editableBase
     && amountCents !== null
@@ -313,12 +327,12 @@ export function EditCommitmentDialog({
       }
       submitLabel="Save"
       wide
-      disabled={needsReason && !reason.trim()}
+      disabled={(needsReason && !reason.trim()) || amountInvalid || taxInvalid}
       onSubmit={() =>
         run(
           () =>
             updateCommitmentAction({
-              ...ref(commitment),
+              ...ref,
               ...(baseChanged
                 ? {
                     base: {
@@ -386,12 +400,19 @@ export function EditCommitmentDialog({
               }
               value={amount}
               onChange={setAmount}
+              invalid={amountInvalid}
+              hint={amountInvalid ? "Enter an amount." : undefined}
             />
             <MoneyField
               label="GST on it"
               value={tax}
               onChange={setTax}
-              hint="As the document states; empty if it does not say."
+              invalid={taxInvalid}
+              hint={
+                taxInvalid
+                  ? "Enter an amount, or leave it empty."
+                  : "As the document states; empty if it does not say."
+              }
             />
             {needsReason ? (
               <TextField
@@ -421,6 +442,7 @@ export function ChangeDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { run, projectId } = useFinance();
+  const ref = useOpenedRef(open, commitment);
   const [category, setCategory] =
     useState<keyof typeof CHANGE_CATEGORY_LABELS>("CHANGE");
   const [direction, setDirection] = useState<"UP" | "DOWN">("UP");
@@ -457,6 +479,7 @@ export function ChangeDialog({
       disabled={
         cents === null
         || cents <= 0
+        || isBadAmount(tax)
         || !reason.trim()
         || (evidence.trim() !== "" && !evidenceUrl)
       }
@@ -464,7 +487,7 @@ export function ChangeDialog({
         run(
           () =>
             addCommitmentChangeAction({
-              ...ref(commitment),
+              ...ref,
               amountCents: sign * (cents ?? 0),
               approve,
               category,
@@ -510,7 +533,12 @@ export function ChangeDialog({
           label="GST on it"
           value={tax}
           onChange={setTax}
-          hint="As stated; 0 if none."
+          invalid={isBadAmount(tax)}
+          hint={
+            isBadAmount(tax)
+              ? "Enter an amount, or leave it empty for none."
+              : "As stated; 0 if none."
+          }
         />
         <TextField
           label="Reason"
@@ -555,10 +583,13 @@ export function PlanDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { run, projectId, overview } = useFinance();
+  const ref = useOpenedRef(open, commitment);
   const [amount, setAmount] = useState("");
   const [day, setDay] = useState("");
   const [description, setDescription] = useState("");
+  const [planVersion, setPlanVersion] = useState(plan?.version ?? 0);
   useOnOpen(open, () => {
+    setPlanVersion(plan?.version ?? 0);
     const suggested = Math.max(0, commitment.figures.undatedCents);
     setAmount(
       plan
@@ -599,10 +630,10 @@ export function PlanDialog({
                   expectedDay: day,
                   planId: plan.planId,
                   projectId,
-                  version: plan.version ?? 0,
+                  version: planVersion,
                 })
               : addPlannedPaymentAction({
-                  ...ref(commitment),
+                  ...ref,
                   amountCents: cents,
                   description,
                   expectedDay: day,
@@ -651,6 +682,7 @@ export function EarnedDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { run, projectId } = useFinance();
+  const ref = useOpenedRef(open, commitment);
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("");
   const [clear, setClear] = useState(false);
@@ -673,7 +705,7 @@ export function EarnedDialog({
         run(
           () =>
             correctEarnedValueAction({
-              ...ref(commitment),
+              ...ref,
               earnedCents: clear ? null : cents,
               projectId,
               reason,
@@ -722,6 +754,7 @@ export function AllocationDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { run, projectId, overview } = useFinance();
+  const ref = useOpenedRef(open, commitment);
   const [rows, setRows] = useState<{ milestoneId: string; amount: string }[]>(
     [],
   );
@@ -738,6 +771,12 @@ export function AllocationDialog({
   const filled = rows.filter(
     (r) => r.milestoneId && parseCents(r.amount) !== null,
   );
+  // Saving replaces the whole split: a row half filled in would be dropped
+  // without anyone removing it, so it is finished or removed first.
+  const incomplete = rows
+    .map((r, index) => ({ index, r }))
+    .filter(({ r }) => !r.milestoneId || parseCents(r.amount) === null)
+    .map(({ index }) => index);
   const total = filled.reduce((t, r) => t + (parseCents(r.amount) ?? 0), 0);
   const agreed = commitment.figures.agreedCents;
   return (
@@ -748,11 +787,12 @@ export function AllocationDialog({
       description="For reporting only. It changes no value, bill, payment date or status."
       submitLabel="Save split"
       wide
+      disabled={incomplete.length > 0}
       onSubmit={() =>
         run(
           () =>
             setCommitmentAllocationsAction({
-              ...ref(commitment),
+              ...ref,
               allocations: filled.map((r) => ({
                 cents: parseCents(r.amount)!,
                 milestoneId: r.milestoneId,
@@ -784,6 +824,7 @@ export function AllocationDialog({
             />
             <MoneyField
               label="Amount"
+              invalid={isBadAmount(row.amount)}
               value={row.amount}
               onChange={(amount) =>
                 setRows((all) =>
@@ -805,6 +846,13 @@ export function AllocationDialog({
           </li>
         ))}
       </ul>
+      {incomplete.length ? (
+        <p role="alert" className="text-xs text-destructive-ink">
+          {incomplete.length === 1 ? "Activity" : "Activities"}{" "}
+          {incomplete.map((i) => i + 1).join(", ")}: choose the activity and
+          enter the amount, or remove {incomplete.length === 1 ? "it" : "them"}.
+        </p>
+      ) : null}
       <div className="flex items-center justify-between text-sm">
         <Button
           type="button"
@@ -842,13 +890,25 @@ export function PaymentDialog({
   const [amount, setAmount] = useState("");
   const [day, setDay] = useState("");
   const [reference, setReference] = useState("");
+  // What was paid when the dialog opened. A payment recorded since is not
+  // written over unseen: the save is refused, and the dialog shows it.
+  const [expectedPaid, setExpectedPaid] = useState(0);
+  const [moved, setMoved] = useState(false);
   const [shown, setShown] = useState<string | null>(null);
   if ((bill?.id ?? null) !== shown) {
     setShown(bill?.id ?? null);
     setAmount(bill ? centsInput(bill.paidCents || bill.totalCents) : "");
     setDay(bill?.paidDay ?? overview.asOf);
     setReference(bill?.paymentReference ?? "");
+    setExpectedPaid(bill?.paidCents ?? 0);
+    setMoved(false);
   }
+  // The bill as it is now, once the refusal has reloaded the figures.
+  const current = bill
+    ? overview.commitments
+        .flatMap((c) => c.bills)
+        .find((b) => b.id === bill.id && b.type === bill.type)
+    : undefined;
   const cents = parseCents(amount);
   return (
     <ActionDialog
@@ -856,22 +916,40 @@ export function PaymentDialog({
       onOpenChange={(open) => !open && onClose()}
       title={`Record payment of ${bill?.invoiceNumber ?? "this bill"}`}
       description={`What was actually paid, inc GST, and the day it left the bank. Total ${bill ? formatCents(bill.totalCents) : ""} inc GST. Approval is not payment: until this is recorded the bill sits on its due date.`}
-      submitLabel="Record payment"
+      submitLabel={moved ? "Confirm payment" : "Record payment"}
       disabled={cents === null || !day}
-      onSubmit={() =>
-        run(
+      onSubmit={async () => {
+        // Confirming after a refusal: the payment now recorded is the one
+        // the office has just been shown.
+        const expected = moved && current ? current.paidCents : expectedPaid;
+        const outcome = await run(
           () =>
             recordBillPaymentAction({
               amountPaidCents: cents,
               bill: { id: bill!.id, type: bill!.type },
+              expectedPaidCents: expected,
               paidDay: day,
               projectId,
               reference: reference.trim() || null,
             }),
           "Payment recorded.",
-        )
-      }
+        );
+        if (!outcome.ok && outcome.code === "domain_stale_version") {
+          setExpectedPaid(expected);
+          setMoved(true);
+        }
+        return outcome;
+      }}
     >
+      {moved && current ? (
+        <p
+          role="status"
+          className="rounded-lg bg-warning-light px-3 py-2 text-sm text-warning-ink"
+        >
+          Paid to date is now {formatCents(current.paidCents)} inc GST. Check
+          the amount below is the total paid to date, then confirm.
+        </p>
+      ) : null}
       <div className="grid gap-4 sm:grid-cols-2">
         <MoneyField
           label="Paid to date (inc GST)"

@@ -22,6 +22,7 @@ import {
 } from "@/lib/domain/project-finance/forecast-dates";
 import { inboxConfidence } from "@/lib/domain/project-finance/overview";
 import { addDays, periodStart } from "@/lib/domain/project-finance/calendar";
+import { requireTax } from "@/lib/domain/project-finance/shared";
 
 // The financial rules are pure, so each figure the Financials section shows
 // can be pinned here without a database.
@@ -662,5 +663,195 @@ describe("reading an emailed bill", () => {
       }).level,
       "LOW",
     );
+  });
+});
+
+describe("review fixes", () => {
+  const booking = (
+    overrides: Partial<CommitmentInput["bookings"][number]> & { id: string },
+  ): CommitmentInput["bookings"][number] => ({
+    agreedCents: 100_000,
+    completed: false,
+    endDay: "2026-12-10",
+    gstCents: 10_000,
+    gstStated: true,
+    invoicedCents: 0,
+    milestoneId: null,
+    milestoneName: null,
+    priceBasis: "QUOTE",
+    startDay: "2026-12-01",
+    status: "CONFIRMED",
+    ...overrides,
+  });
+  const change = (amountCents: number, taxCents: number) => ({
+    amountCents,
+    category: "CHANGE" as const,
+    createdAt: "x",
+    decidedAt: "x",
+    evidenceName: null,
+    evidenceUrl: null,
+    id: `ch-${amountCents}`,
+    reason: "Change",
+    status: "APPROVED" as const,
+    taxCents,
+    variationId: null,
+    version: 0,
+  });
+  const trade = (overrides: Partial<CommitmentInput>) =>
+    commitment({
+      baseTaxCents: null,
+      kind: "TRADE",
+      source: "BOOKINGS",
+      ...overrides,
+    });
+
+  test("an activity listed earlier that finishes later still holds back the next", () => {
+    const forecasts = forecastActivities(
+      [
+        activity({
+          actualDay: "2026-11-20",
+          id: "a",
+          order: 1,
+          startDay: "2026-11-02",
+          status: "DONE",
+        }),
+        activity({
+          actualDay: "2026-11-10",
+          id: "b",
+          order: 2,
+          startDay: "2026-11-05",
+          status: "DONE",
+        }),
+        activity({ id: "c", order: 3, targetDay: "2026-11-01" }),
+      ],
+      "2026-11-02",
+      "2026-11-02",
+    );
+    // b keeps its own end, but c waits for a.
+    assert.equal(forecasts.get("b")!.end, "2026-11-10");
+    assert.equal(forecasts.get("c")!.start, "2026-11-20");
+  });
+
+  test("an approved reduction takes a booking's unbilled price down", () => {
+    const figures = commitmentFigures(
+      trade({
+        baseCents: 100_000,
+        bookings: [booking({ id: "b1" })],
+        changes: [change(-20_000, -2000)],
+      }),
+    );
+    assert.deepEqual(
+      figures.plan.map((p) => [p.remainingCents, p.remainingTaxCents]),
+      [[80_000, 8000]],
+    );
+    assert.equal(figures.undatedCents, 0);
+  });
+
+  test("approved changes beyond the bookings carry their own stated tax", () => {
+    const figures = commitmentFigures(
+      trade({
+        baseCents: 100_000,
+        bookings: [booking({ id: "b1" })],
+        changes: [change(10_000, 1000)],
+      }),
+    );
+    const extra = figures.plan.find((p) => p.source === "CHANGES")!;
+    assert.equal(extra.remainingCents, 10_000);
+    assert.equal(extra.remainingTaxCents, 1000);
+  });
+
+  test("a later booking's over-billing is not taken off an earlier booking", () => {
+    const figures = commitmentFigures(
+      trade({
+        baseCents: 200_000,
+        bills: [
+          bill({
+            bookingId: "late",
+            subTotalCents: 150_000,
+            totalCents: 165_000,
+            type: "TRADIE_INVOICE",
+          }),
+        ],
+        bookings: [
+          booking({ endDay: "2026-12-10", id: "early" }),
+          booking({ endDay: "2026-12-20", id: "late", invoicedCents: 150_000 }),
+        ],
+      }),
+    );
+    assert.deepEqual(
+      figures.plan.map((p) => [p.id, p.remainingCents]),
+      [["booking:early", 100_000]],
+    );
+  });
+
+  test("a claim with Xero's payment but no date is never placed after today", () => {
+    const { events } = clientEvents(
+      [
+        stage({
+          claim: {
+            dueDay: "2026-12-20",
+            id: "inv",
+            invoiceNumber: "INV-9",
+            issuedDay: "2026-11-20",
+            paidCents: 55_000,
+            paidDay: null,
+            status: "AUTHORISED",
+            subTotalCents: 100_000,
+            taxCents: 10_000,
+            totalCents: 110_000,
+          },
+        }),
+      ],
+      [],
+      "2026-11-30",
+    );
+    const received = events.find((e) => e.status === "RECEIVED")!;
+    assert.equal(received.day, "2026-11-30");
+    assert.equal(cashToday(events, "2026-11-30", null).cents, 55_000);
+  });
+
+  test("a job that has not started still has today's period", () => {
+    const grid = buildCashGrid({
+      asOf: "2026-11-30",
+      events: [],
+      firstDay: "2027-06-01",
+      horizonWeeks: 4,
+      opening: null,
+      period: "WEEKLY",
+      rows: [],
+    });
+    assert.ok(grid.columns.length > 0);
+    assert.ok(grid.columns[grid.asOfColumn].containsAsOf);
+  });
+
+  test("cash today says when some of it states no tax", () => {
+    const { events } = clientEvents(
+      [],
+      [
+        {
+          approvedDay: "2026-11-01",
+          dueDay: null,
+          exCents: 10_000,
+          id: "v1",
+          invoiced: true,
+          label: "V-001",
+          paidCents: 10_000,
+          paidDay: "2026-11-10",
+          taxCents: null,
+        },
+      ],
+      "2026-11-30",
+    );
+    const cash = cashToday(events, "2026-11-30", null);
+    assert.equal(cash.cents, 10_000);
+    assert.equal(cash.taxUnknown, true);
+  });
+});
+
+describe("GST on a reduction", () => {
+  test("a reduction can take GST off, never add it", () => {
+    assert.equal(requireTax(-1000, -10_000, "tax"), -1000);
+    assert.equal(requireTax(0, -10_000, "tax"), 0);
+    assert.throws(() => requireTax(1000, -10_000, "tax"), /reduction/);
   });
 });

@@ -171,6 +171,7 @@ describe("the withheld part of a bill", () => {
         {
           amountPaidCents: 132_000,
           bill: { id: "bill-1", type: "COMMITMENT_BILL" },
+          expectedPaidCents: 0,
           paidDay: "2026-12-10",
           projectId: PROJECT.id,
           reference: null,

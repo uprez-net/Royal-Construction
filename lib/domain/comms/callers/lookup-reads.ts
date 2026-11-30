@@ -230,16 +230,24 @@ export async function projectFinancials(
     (event) => event.status === "CLAIMED" || event.status === "OVERDUE",
   );
   const owedCents = owed.reduce((sum, event) => sum + incOf(event), 0);
+  // A claim that states no tax is counted ex GST: say so, rather than call
+  // the whole figure GST-inclusive.
+  const owedTaxUnknown = owed.filter((event) => event.taxCents === null).length;
   const overdue = owed.filter((event) => event.status === "OVERDUE").length;
   const low = kpis.lowest.inc;
   const lowFrom = low ? overview.cash.grid.columns[low.column]?.start : null;
   return answer(
     [
       `${field(match.name)} — contract and profit ex GST, cash inc GST:`,
+      ...(overview.contract.readable
+        ? []
+        : [
+            "The contract's claim schedule could not be read, so these figures use the standard stage schedule.",
+          ]),
       `Contract value: ${spokenDollars(kpis.contract.exCents)}${kpis.contract.variationCount ? `, including ${kpis.contract.variationCount} variation${kpis.contract.variationCount === 1 ? "" : "s"}` : ""}.`,
       `Costs committed: ${spokenDollars(kpis.committed.agreedCents)}${kpis.committed.amountMissingCount ? ` (${kpis.committed.amountMissingCount} with no amount entered yet)` : ""}.`,
       `Forecast profit: ${spokenDollars(kpis.profit.profitCents)}${kpis.profit.percent === null ? "" : ` (${Math.round(kpis.profit.percent)}%)`}.`,
-      `Client payments received: ${spokenDollars(received)}; claimed and not yet paid: ${spokenDollars(owedCents)}${overdue ? `, ${overdue} overdue` : ""}.`,
+      `Client payments received: ${spokenDollars(received)}; claimed and not yet paid: ${spokenDollars(owedCents)}${overdue ? `, ${overdue} overdue` : ""}${owedTaxUnknown ? ` (${owedTaxUnknown} of those state${owedTaxUnknown === 1 ? "s" : ""} no GST and ${owedTaxUnknown === 1 ? "is" : "are"} counted without it)` : ""}.`,
       kpis.cashToday.kind === "BANK"
         ? `Cash at bank today: ${spokenDollars(kpis.cashToday.cents)}.`
         : `Net cash to date: ${spokenDollars(kpis.cashToday.cents)}.`,

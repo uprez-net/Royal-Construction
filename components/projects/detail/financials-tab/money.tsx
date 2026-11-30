@@ -85,6 +85,14 @@ export function parseCents(value: string): number | null {
   return Number.isFinite(parsed) ? Math.round(parsed * 100) : null;
 }
 
+/**
+ * Something typed that is not an amount. Empty is not: an empty field is
+ * left blank on purpose.
+ */
+export function isBadAmount(value: string): boolean {
+  return value.trim() !== "" && parseCents(value) === null;
+}
+
 /** Cents as the text a money field starts with. */
 export function centsInput(cents: number | null | undefined): string {
   return cents === null || cents === undefined ? "" : (cents / 100).toFixed(2);

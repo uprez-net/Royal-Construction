@@ -157,10 +157,18 @@ function VariationWizard({
   const activity = options.data?.activities.find(
     (option) => option.id === milestoneId,
   );
-  // The suggested new price, once the activity's current price is known.
-  const [pricePrefilled, setPricePrefilled] = useState(false);
-  if (!pricePrefilled && initialPriceChangeCents !== undefined && activity) {
-    setPricePrefilled(true);
+  // The suggested new price: the chosen activity's current price moved by
+  // the difference, worked out again for each activity chosen until the
+  // office types a price of its own.
+  const [suggestedFor, setSuggestedFor] = useState<string | null>(null);
+  const [priceEdited, setPriceEdited] = useState(false);
+  if (
+    !priceEdited
+    && initialPriceChangeCents !== undefined
+    && activity
+    && suggestedFor !== activity.id
+  ) {
+    setSuggestedFor(activity.id);
     setNewPrice(
       ((activity.currentPriceCents + initialPriceChangeCents) / 100).toFixed(2),
     );
@@ -435,7 +443,10 @@ function VariationWizard({
                     inputMode="decimal"
                     placeholder="0.00"
                     value={newPrice}
-                    onChange={(event) => setNewPrice(event.target.value)}
+                    onChange={(event) => {
+                      setPriceEdited(true);
+                      setNewPrice(event.target.value);
+                    }}
                     aria-describedby={
                       fieldError("newPrice") ?? "variation-charge"
                     }

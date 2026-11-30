@@ -17,13 +17,24 @@ import type {
 import { CheckField, SelectField } from "./commitment-dialogs";
 import { useFinance } from "./finance-context";
 import { ActionDialog, MoneyField, TextField } from "./finance-dialogs";
-import { centsInput, formatCents, formatDay, parseCents } from "./money";
+import {
+  centsInput,
+  formatCents,
+  formatDay,
+  isBadAmount,
+  parseCents,
+} from "./money";
 
 type Line = {
   description: string;
   amount: string;
   tax: string;
   kind: "CONTRACT" | "EXTRA";
+  /**
+   * The bill printed no lines: this one stands for the whole bill, and its
+   * amount and GST are the reviewed bill's own until someone edits them.
+   */
+  whole?: boolean;
 };
 
 function startLines(item: FinanceInboxItem): Line[] {
@@ -37,10 +48,11 @@ function startLines(item: FinanceInboxItem): Line[] {
   }
   return [
     {
-      amount: centsInput(item.fields.subTotalCents),
+      amount: "",
       description: "Whole bill",
       kind: "CONTRACT",
-      tax: centsInput(item.fields.totalTaxCents),
+      tax: "",
+      whole: true,
     },
   ];
 }
@@ -75,7 +87,8 @@ export function ApproveBillDialog({
   const [withheldReason, setWithheldReason] = useState("");
   const [ackLow, setAckLow] = useState(false);
   const [ackDuplicate, setAckDuplicate] = useState(false);
-  const [ackOver, setAckOver] = useState(false);
+  // The overrun the reviewer confirmed: a different amount asks again.
+  const [ackOverCents, setAckOverCents] = useState<number | null>(null);
   const [shown, setShown] = useState<string | null>(null);
   if ((item?.id ?? null) !== shown) {
     setShown(item?.id ?? null);
@@ -92,7 +105,8 @@ export function ApproveBillDialog({
             : ""),
       );
       setNumber(item.fields.invoiceNumber ?? "");
-      setIssued(item.fields.issuedDate ?? overview.asOf);
+      // No date read is left blank for the reviewer to enter, not guessed.
+      setIssued(item.fields.issuedDate ?? "");
       setDue(item.fields.dueDate ?? "");
       setSubTotal(centsInput(item.fields.subTotalCents));
       setGst(centsInput(item.fields.totalTaxCents));
@@ -104,7 +118,7 @@ export function ApproveBillDialog({
       setWithheldReason("");
       setAckLow(false);
       setAckDuplicate(false);
-      setAckOver(false);
+      setAckOverCents(null);
     }
   }
 
@@ -112,9 +126,23 @@ export function ApproveBillDialog({
   const commitment = overview.commitments.find((c) => c.key === key) ?? null;
   const subTotalCents = parseCents(subTotal);
   const gstCents = parseCents(gst);
+  // The whole-bill line follows the reviewed fields.
+  const lineAmount = (l: Line) => (l.whole ? subTotal : l.amount);
+  const lineTax = (l: Line) => (l.whole ? gst : l.tax);
+  // A line whose amount is not a number, or an extra with none, would be
+  // dropped from the approval; it is fixed or removed first.
+  const badLines = lines
+    .map((l, index) => ({ index, l }))
+    .filter(
+      ({ l }) =>
+        isBadAmount(lineAmount(l))
+        || isBadAmount(lineTax(l))
+        || (l.kind === "EXTRA" && parseCents(lineAmount(l)) === null),
+    )
+    .map(({ index }) => index);
   const extraCents = lines
     .filter((l) => l.kind === "EXTRA")
-    .reduce((t, l) => t + (parseCents(l.amount) ?? 0), 0);
+    .reduce((t, l) => t + (parseCents(lineAmount(l)) ?? 0), 0);
   const withheldCents = withhold ? (parseCents(withheldAmount) ?? 0) : 0;
   const withheldTaxCents = withhold ? parseCents(withheldGst) : 0;
   // The bill's own GST on the withheld part, as a suggestion only.
@@ -133,12 +161,17 @@ export function ApproveBillDialog({
     (subTotalCents ?? 0) - (raiseExtra ? extraCents : 0) - withheldCents;
   const left = commitment ? commitment.figures.leftToBillCents : 0;
   const over = commitment !== null && counted > left;
-  const lowConfidence = item?.confidence.level === "LOW" && !item.original;
+  const overCents = over ? counted - Math.max(0, left) : 0;
+  const ackOver = over && ackOverCents === overCents;
+  // The fields as they stand now: a correction that still reads as low
+  // confidence is confirmed too.
+  const lowConfidence = item?.confidence.level === "LOW";
   const possibleDuplicate = Boolean(item?.duplicates.some((d) => !d.blocking));
   const ready =
     commitment !== null
     && (supplier || scheduleId !== "")
     && withholdValid
+    && badLines.length === 0
     && (raiseExtra ? extraCents : 0) + withheldCents <= (subTotalCents ?? 0)
     && number.trim() !== ""
     && issued !== ""
@@ -177,13 +210,15 @@ export function ApproveBillDialog({
                 taxCents: gstCents!,
               },
               inboxId: item!.id,
+              // Only a contract line left wholly blank is left out; every
+              // other line was checked above.
               lines: lines
-                .filter((l) => parseCents(l.amount) !== null)
+                .filter((l) => parseCents(lineAmount(l)) !== null)
                 .map((l) => ({
-                  amountCents: parseCents(l.amount)!,
+                  amountCents: parseCents(lineAmount(l))!,
                   description: l.description,
                   kind: l.kind,
-                  taxCents: parseCents(l.tax),
+                  taxCents: parseCents(lineTax(l)),
                 })),
               projectId,
               raiseExtraAsChange: raiseExtra && extraCents > 0,
@@ -262,8 +297,17 @@ export function ApproveBillDialog({
             value={subTotal}
             onChange={setSubTotal}
             required
+            invalid={isBadAmount(subTotal)}
+            hint={isBadAmount(subTotal) ? "Enter an amount." : undefined}
           />
-          <MoneyField label="GST" value={gst} onChange={setGst} required />
+          <MoneyField
+            label="GST"
+            value={gst}
+            onChange={setGst}
+            required
+            invalid={isBadAmount(gst)}
+            hint={isBadAmount(gst) ? "Enter an amount; 0 if none." : undefined}
+          />
         </div>
       </div>
 
@@ -275,7 +319,7 @@ export function ApproveBillDialog({
           {lines.map((line, index) => (
             <li
               key={index}
-              className="grid grid-cols-[1fr_7rem_9rem_auto] items-end gap-2"
+              className="grid grid-cols-[1fr_7rem_6rem_9rem_auto] items-end gap-2"
             >
               <TextField
                 label={`Line ${index + 1}`}
@@ -290,10 +334,29 @@ export function ApproveBillDialog({
               />
               <MoneyField
                 label="Ex GST"
-                value={line.amount}
+                value={lineAmount(line)}
+                invalid={badLines.includes(index)}
                 onChange={(amount) =>
                   setLines((all) =>
-                    all.map((l, i) => (i === index ? { ...l, amount } : l)),
+                    all.map((l, i) =>
+                      i === index
+                        ? { ...l, amount, tax: lineTax(l), whole: false }
+                        : l,
+                    ),
+                  )
+                }
+              />
+              <MoneyField
+                label="GST"
+                value={lineTax(line)}
+                invalid={isBadAmount(lineTax(line))}
+                onChange={(tax) =>
+                  setLines((all) =>
+                    all.map((l, i) =>
+                      i === index
+                        ? { ...l, amount: lineAmount(l), tax, whole: false }
+                        : l,
+                    ),
                   )
                 }
               />
@@ -324,6 +387,14 @@ export function ApproveBillDialog({
             </li>
           ))}
         </ul>
+        {badLines.length ? (
+          <p role="alert" className="text-xs text-destructive-ink">
+            {badLines.length === 1 ? "Line" : "Lines"}{" "}
+            {badLines.map((i) => i + 1).join(", ")}: enter{" "}
+            {badLines.length === 1 ? "its amount" : "their amounts"} (an extra
+            needs one), or remove {badLines.length === 1 ? "it" : "them"}.
+          </p>
+        ) : null}
         <Button
           type="button"
           variant="outline"
@@ -425,9 +496,9 @@ export function ApproveBillDialog({
         ) : null}
         {over ? (
           <CheckField
-            label={`Approve ${formatCents(counted - Math.max(0, left))} over the agreed amount`}
+            label={`Approve ${formatCents(overCents)} over the agreed amount`}
             checked={ackOver}
-            onChange={setAckOver}
+            onChange={(checked) => setAckOverCents(checked ? overCents : null)}
             hint="Or mark the extra lines above and raise them as a change, withhold the part not agreed, or hold the bill and ask the sender."
           />
         ) : null}
