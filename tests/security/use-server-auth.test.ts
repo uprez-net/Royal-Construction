@@ -110,6 +110,13 @@ const CALLER_CHECKS = new Set([
   "recordClientReceipt",
   "voidClientReceipt",
   "updateFinancialSettings",
+  "setBillWithheld",
+  // Supplier orders: the same authorizeProjectFinancials before any read.
+  "saveSupplierOrderDraft",
+  "prepareSupplierOrderEmail",
+  "sendSupplierOrder",
+  "placeSupplierOrder",
+  "cancelSupplierOrder",
   // Request recheck: both call requireAdminPrincipal and authorizeProject
   // before they read the booking or send anything.
   "prepareTradieInvoiceRecheck",

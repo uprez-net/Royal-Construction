@@ -16,6 +16,7 @@ import {
   cancelCommitmentAction,
   cancelPlannedPaymentAction,
   decideCommitmentChangeAction,
+  setBillWithheldAction,
   voidBillAction,
 } from "@/lib/data/project-finance";
 import type {
@@ -33,6 +34,7 @@ import {
   EditCommitmentDialog,
   PaymentDialog,
   PlanDialog,
+  WithholdDialog,
 } from "./commitment-dialogs";
 import { CommitmentFlags, SupplyModePill } from "./commitments-view";
 import {
@@ -56,7 +58,8 @@ const EARNED_BASIS = {
 const SOURCE_LABEL = {
   BOOKINGS: "The tradie's quote, captured when they were scheduled",
   HBCF: "HBCF claim papers on the project; premium entered by the office",
-  MANUAL: "Entered by hand (until supplier orders are placed in the app)",
+  MANUAL: "Entered by hand",
+  SUPPLIER_ORDER: "A supplier order raised from Materials",
 } as const;
 
 function Section({
@@ -149,6 +152,10 @@ export function CommitmentDetail({
   const [editingPlan, setEditingPlan] = useState<PlanLine | null>(null);
   const [paying, setPaying] = useState<CommitmentBillInput | null>(null);
   const [voiding, setVoiding] = useState<CommitmentBillInput | null>(null);
+  const [withholding, setWithholding] = useState<CommitmentBillInput | null>(
+    null,
+  );
+  const [releasing, setReleasing] = useState<CommitmentBillInput | null>(null);
   const [removingPlan, setRemovingPlan] = useState<PlanLine | null>(null);
   const [rejecting, setRejecting] = useState<{
     id: string;
@@ -206,7 +213,14 @@ export function CommitmentDetail({
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
         <div className="space-y-5">
           <dl className="grid grid-cols-[9.5rem_1fr] gap-x-3 gap-y-1.5 text-sm">
-            <Fact label="Source">{SOURCE_LABEL[commitment.source]}</Fact>
+            <Fact label="Source">
+              {SOURCE_LABEL[commitment.source]}
+              {commitment.order ? (
+                <span className="block font-mono text-xs text-muted-foreground">
+                  {commitment.order.reference}
+                </span>
+              ) : null}
+            </Fact>
             {commitment.tradieName ? (
               <Fact label="Tradie">{commitment.tradieName}</Fact>
             ) : null}
@@ -573,6 +587,15 @@ export function CommitmentDetail({
                           <Td mono>{formatDay(bill.dueDay)}</Td>
                           <Td right mono>
                             {formatCents(bill.subTotalCents)}
+                            {bill.withheldCents > 0 ? (
+                              <span
+                                className="block font-sans text-[11px] text-warning-ink"
+                                title={bill.withheldReason ?? undefined}
+                              >
+                                of {formatCents(bill.invoicedSubTotalCents)} ·{" "}
+                                {formatCents(bill.withheldCents)} withheld
+                              </span>
+                            ) : null}
                           </Td>
                           <Td right mono>
                             {formatCents(bill.paidCents)}
@@ -604,6 +627,28 @@ export function CommitmentDetail({
                             </StatusPill>
                           </Td>
                           <Td>
+                            <span className="mb-1 flex gap-1">
+                              {bill.withheldCents > 0 ? (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setReleasing(bill)}
+                                >
+                                  Release withheld
+                                </Button>
+                              ) : null}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => setWithholding(bill)}
+                              >
+                                {bill.withheldCents > 0
+                                  ? "Change withheld"
+                                  : "Withhold part"}
+                              </Button>
+                            </span>
                             {bill.source === "MANUAL" ? (
                               <span className="flex gap-1">
                                 <Button
@@ -812,6 +857,25 @@ export function CommitmentDetail({
         onOpenChange={(o) => !o && setDialog(null)}
       />
       <PaymentDialog bill={paying} onClose={() => setPaying(null)} />
+      <WithholdDialog bill={withholding} onClose={() => setWithholding(null)} />
+      <ReasonDialog
+        open={releasing !== null}
+        onOpenChange={(o) => !o && setReleasing(null)}
+        title={`Release what is withheld on ${releasing?.invoiceNumber ?? "this bill"}`}
+        description={`${releasing ? formatCents(releasing.withheldCents) : ""} ex GST becomes billed and due on the bill's due date. Withheld because: ${releasing?.withheldReason ?? "no reason recorded"}.`}
+        submitLabel="Release"
+        onSubmit={(reason) =>
+          run(
+            () =>
+              setBillWithheldAction({
+                bill: { id: releasing!.id, type: releasing!.type },
+                projectId,
+                withheld: { amountCents: 0, reason, taxCents: 0 },
+              }),
+            "Withheld part released.",
+          )
+        }
+      />
       <RecheckInvoiceDialog
         projectId={projectId}
         scheduleId={recheck}

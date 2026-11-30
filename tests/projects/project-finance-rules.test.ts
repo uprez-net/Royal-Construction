@@ -132,6 +132,10 @@ const commitment = (
 });
 
 const bill = (overrides: Partial<CommitmentInput["bills"][number]>) => ({
+  invoicedSubTotalCents: overrides.subTotalCents ?? 40_000,
+  withheldCents: 0,
+  withheldReason: null,
+  withheldTaxCents: 0,
   bookingId: null,
   documentName: null,
   documentUrl: null,

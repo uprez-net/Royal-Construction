@@ -46,10 +46,11 @@ function startLines(item: FinanceInboxItem): Line[] {
 }
 
 /**
- * Approve an emailed bill: check every field, attach it to one package and
- * booking, say which lines are extras, and confirm anything doubtful. The
- * server refuses an approval that skips a check; this dialog asks for each one
- * up front so that refusal is rare.
+ * Approve an emailed bill: check every field, attach it to one commitment (a
+ * tradie's package and booking, or a supplier's order or cost), say which
+ * lines are extras, withhold any part not agreed, and confirm anything
+ * doubtful. The server refuses an approval that skips a check; this dialog
+ * asks for each one up front so that refusal is rare.
  */
 export function ApproveBillDialog({
   item,
@@ -68,6 +69,10 @@ export function ApproveBillDialog({
   const [gst, setGst] = useState("");
   const [lines, setLines] = useState<Line[]>([]);
   const [raiseExtra, setRaiseExtra] = useState(true);
+  const [withhold, setWithhold] = useState(false);
+  const [withheldAmount, setWithheldAmount] = useState("");
+  const [withheldGst, setWithheldGst] = useState("");
+  const [withheldReason, setWithheldReason] = useState("");
   const [ackLow, setAckLow] = useState(false);
   const [ackDuplicate, setAckDuplicate] = useState(false);
   const [ackOver, setAckOver] = useState(false);
@@ -93,26 +98,48 @@ export function ApproveBillDialog({
       setGst(centsInput(item.fields.totalTaxCents));
       setLines(startLines(item));
       setRaiseExtra(true);
+      setWithhold(false);
+      setWithheldAmount("");
+      setWithheldGst("");
+      setWithheldReason("");
       setAckLow(false);
       setAckDuplicate(false);
       setAckOver(false);
     }
   }
 
+  const supplier = item?.sender === "SUPPLIER";
   const commitment = overview.commitments.find((c) => c.key === key) ?? null;
   const subTotalCents = parseCents(subTotal);
   const gstCents = parseCents(gst);
   const extraCents = lines
     .filter((l) => l.kind === "EXTRA")
     .reduce((t, l) => t + (parseCents(l.amount) ?? 0), 0);
-  const counted = (subTotalCents ?? 0) - (raiseExtra ? extraCents : 0);
+  const withheldCents = withhold ? (parseCents(withheldAmount) ?? 0) : 0;
+  const withheldTaxCents = withhold ? parseCents(withheldGst) : 0;
+  // The bill's own GST on the withheld part, as a suggestion only.
+  const suggestedWithheldGst =
+    withheldCents > 0 && subTotalCents && gstCents !== null
+      ? Math.round((gstCents * withheldCents) / subTotalCents)
+      : null;
+  const withholdValid =
+    !withhold
+    || (withheldCents > 0
+      && withheldCents < (subTotalCents ?? 0)
+      && withheldTaxCents !== null
+      && withheldTaxCents <= (gstCents ?? 0)
+      && withheldReason.trim() !== "");
+  const counted =
+    (subTotalCents ?? 0) - (raiseExtra ? extraCents : 0) - withheldCents;
   const left = commitment ? commitment.figures.leftToBillCents : 0;
   const over = commitment !== null && counted > left;
   const lowConfidence = item?.confidence.level === "LOW" && !item.original;
   const possibleDuplicate = Boolean(item?.duplicates.some((d) => !d.blocking));
   const ready =
     commitment !== null
-    && scheduleId !== ""
+    && (supplier || scheduleId !== "")
+    && withholdValid
+    && (raiseExtra ? extraCents : 0) + withheldCents <= (subTotalCents ?? 0)
     && number.trim() !== ""
     && issued !== ""
     && subTotalCents !== null
@@ -126,8 +153,8 @@ export function ApproveBillDialog({
     <ActionDialog
       open={item !== null}
       onOpenChange={(open) => !open && onClose()}
-      title={`Approve ${item?.tradieName ?? ""}'s bill`}
-      description="Check every field against the document. Approving records the bill once, updates the package, puts its unpaid amount on its due date and replaces the planned payment it covers."
+      title={`Approve ${item?.fromName ?? ""}'s bill`}
+      description={`Check every field against the document. Approving records the bill once, updates the ${supplier ? "order or cost" : "package"}, puts its approved unpaid amount on its due date and replaces the planned payment it covers.`}
       submitLabel="Approve and attach"
       wide
       disabled={!ready}
@@ -160,16 +187,23 @@ export function ApproveBillDialog({
                 })),
               projectId,
               raiseExtraAsChange: raiseExtra && extraCents > 0,
-              scheduleId,
+              scheduleId: supplier ? null : scheduleId,
               version: item!.version,
+              withheld: withhold
+                ? {
+                    amountCents: withheldCents,
+                    reason: withheldReason.trim(),
+                    taxCents: withheldTaxCents ?? 0,
+                  }
+                : null,
             }),
-          `Bill ${number} approved${due ? `, due ${formatDay(due)}` : ""}.`,
+          `Bill ${number} approved${withhold ? `, ${formatCents(withheldCents)} withheld` : ""}${due ? `, due ${formatDay(due)}` : ""}.`,
         )
       }
     >
       <div className="grid gap-4 sm:grid-cols-2">
         <SelectField
-          label="Package"
+          label={supplier ? "Order or cost" : "Package"}
           value={key}
           required
           onChange={(next) => {
@@ -188,16 +222,20 @@ export function ApproveBillDialog({
             value: candidate,
           }))}
         />
-        <SelectField
-          label="Booking it bills"
-          value={scheduleId}
-          required
-          onChange={setScheduleId}
-          options={(commitment?.bookings ?? []).map((b) => ({
-            label: `${b.label} (${formatDay(b.startDay)})`,
-            value: b.id,
-          }))}
-        />
+        {supplier ? (
+          <div />
+        ) : (
+          <SelectField
+            label="Booking it bills"
+            value={scheduleId}
+            required
+            onChange={setScheduleId}
+            options={(commitment?.bookings ?? []).map((b) => ({
+              label: `${b.label} (${formatDay(b.startDay)})`,
+              value: b.id,
+            }))}
+          />
+        )}
         <TextField
           label="Invoice number"
           value={number}
@@ -302,11 +340,53 @@ export function ApproveBillDialog({
         </Button>
         {extraCents > 0 ? (
           <CheckField
-            label={`Raise the ${formatCents(extraCents)} extra as an approved change on the package`}
+            label={`Raise the ${formatCents(extraCents)} extra as an approved change on the ${supplier ? "order" : "package"}`}
             checked={raiseExtra}
             onChange={setRaiseExtra}
-            hint="Keeps it apart from the quote, with this bill as its evidence. If the client should pay for it, raise a client variation from the Variations tab too."
+            hint="Keeps it apart from the quote, with this bill as its evidence. If the client should pay for it, raise a client variation from the Variations tab too. If it is not agreed, withhold it below instead."
           />
+        ) : null}
+      </fieldset>
+
+      <fieldset className="space-y-2">
+        <legend className="sr-only">Approve only part</legend>
+        <CheckField
+          label="Approve only part of this bill"
+          checked={withhold}
+          onChange={(next) => {
+            setWithhold(next);
+            if (next && !withheldAmount && extraCents > 0 && !raiseExtra) {
+              setWithheldAmount(centsInput(extraCents));
+            }
+          }}
+          hint="The part withheld is not billed, not due and not paid. It stays on the bill, visible, until it is released. Nothing is sent to the sender."
+        />
+        {withhold ? (
+          <div className="grid gap-3 sm:grid-cols-[9rem_9rem_1fr]">
+            <MoneyField
+              label="Withheld, ex GST"
+              value={withheldAmount}
+              onChange={setWithheldAmount}
+              required
+            />
+            <MoneyField
+              label="GST on it"
+              value={withheldGst}
+              onChange={setWithheldGst}
+              required
+              hint={
+                suggestedWithheldGst !== null
+                  ? `At the bill's own GST: ${formatCents(suggestedWithheldGst)}`
+                  : undefined
+              }
+            />
+            <TextField
+              label="Why it is not approved"
+              value={withheldReason}
+              onChange={setWithheldReason}
+              required
+            />
+          </div>
         ) : null}
       </fieldset>
 
@@ -315,7 +395,11 @@ export function ApproveBillDialog({
           {commitment.label}: {formatCents(commitment.figures.agreedCents)}{" "}
           agreed, {formatCents(commitment.figures.billedCents)} billed,{" "}
           {formatCents(left)} left to bill. This bill counts{" "}
-          {formatCents(counted)} against it.
+          {formatCents(counted)} against it
+          {withheldCents > 0
+            ? `, with ${formatCents(withheldCents)} withheld`
+            : ""}
+          .
         </p>
       ) : null}
 
@@ -344,7 +428,7 @@ export function ApproveBillDialog({
             label={`Approve ${formatCents(counted - Math.max(0, left))} over the agreed amount`}
             checked={ackOver}
             onChange={setAckOver}
-            hint="Or mark the extra lines above and raise them as a change, or hold the bill and ask the tradie."
+            hint="Or mark the extra lines above and raise them as a change, withhold the part not agreed, or hold the bill and ask the sender."
           />
         ) : null}
       </div>

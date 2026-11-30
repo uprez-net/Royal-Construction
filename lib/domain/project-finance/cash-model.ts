@@ -29,7 +29,15 @@ import type { StageForecast } from "./forecast-dates";
 // the as-of day as OVERDUE, with the day it was meant for kept beside it, so
 // the history columns show only what actually happened.
 
-export type CashGroup = "CLIENT" | "TRADE" | "MATERIALS" | "PROJECT";
+export type CashGroup =
+  | "CLIENT"
+  | "TRADE"
+  | "MATERIALS"
+  | "PROJECT"
+  /** Company overheads shared onto the project: only with the switch on. */
+  | "OVERHEAD"
+  /** GST to or from the ATO, once Finance has set the BAS rule. */
+  | "TAX";
 export type CashDirection = "IN" | "OUT";
 export type CashStatus =
   /** Money actually received from the client. */
@@ -45,7 +53,12 @@ export type CashStatus =
   /** Client money expected when a stage completes. */
   | "FORECAST"
   /** A commitment's unbilled amount on its planned date. */
-  | "PLANNED";
+  | "PLANNED"
+  /**
+   * A company-level figure shared onto the project -- overheads, BAS -- on
+   * its own date. Never actual, never carried to today.
+   */
+  | "ALLOCATED";
 
 export type CashSourceType =
   | "CLAIM"
@@ -54,7 +67,9 @@ export type CashSourceType =
   | "VARIATION"
   | "TRADIE_INVOICE"
   | "COMMITMENT_BILL"
-  | "PLAN";
+  | "PLAN"
+  | "OVERHEAD"
+  | "BAS";
 
 export type CashEvent = {
   readonly id: string;
@@ -65,6 +80,11 @@ export type CashEvent = {
   readonly day: DayKey;
   /** Its own date, when that is in the past and it has been carried to today. */
   readonly originalDay: DayKey | null;
+  /**
+   * The day its claim or bill was issued, where it has one: when its GST
+   * falls on an accruals basis BAS.
+   */
+  readonly accrualDay?: DayKey | null;
   readonly exCents: Cents;
   /** Null when its source does not state the tax. */
   readonly taxCents: Cents | null;
@@ -209,6 +229,7 @@ export function clientEvents(
         direction: "IN",
         exCents: exOf(receivedInc),
         group: "CLIENT",
+        accrualDay: stage.claim.issuedDay,
         id: `claim-paid:${stage.claim.id}`,
         label: `${stage.claim.invoiceNumber ?? "Claim"} · received`,
         originalDay: null,
@@ -249,6 +270,7 @@ export function clientEvents(
         direction: "IN",
         exCents: exOf(remainingInc),
         group: "CLIENT",
+        accrualDay: stage.claim.issuedDay,
         id: `claim-due:${stage.claim.id}`,
         label: `${stage.claim.invoiceNumber ?? "Claim"} · due ${dateLabel(stage.claim.dueDay)}`,
         rowKey,
@@ -387,6 +409,7 @@ export function commitmentEvents(
         direction: "OUT",
         exCents: paidEx,
         group,
+        accrualDay: bill.issuedDay,
         id: `paid:${bill.id}`,
         label: `${number} · paid`,
         originalDay: null,
@@ -410,6 +433,7 @@ export function commitmentEvents(
         direction: "OUT",
         exCents: unpaidEx,
         group,
+        accrualDay: bill.issuedDay,
         id: `due:${bill.id}`,
         label: `${number} · due ${dateLabel(due)}`,
         rowKey,
@@ -510,6 +534,7 @@ const STATUS_RANK: Record<CashStatus, number> = {
   FORECAST: 2,
   PAID: 1,
   RECEIVED: 1,
+  ALLOCATED: 0,
 };
 
 const MAX_PERIODS: Record<FinancialPeriod, number> = {

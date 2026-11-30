@@ -280,8 +280,16 @@ function SummaryCell({
 }
 
 function FinanceSummary() {
-  const { overview, incGst, openView } = useFinance();
+  const { overview, incGst, openView, showOverheads } = useFinance();
   const { kpis } = overview;
+  const afterOverheads =
+    showOverheads && kpis.profit.afterOverheadsCents !== null;
+  const profitCents = afterOverheads
+    ? kpis.profit.afterOverheadsCents!
+    : kpis.profit.profitCents;
+  const profitPercent = afterOverheads
+    ? kpis.profit.afterOverheadsPercent
+    : kpis.profit.percent;
   const contract =
     incGst && kpis.contract.incCents !== null
       ? kpis.contract.incCents
@@ -327,16 +335,22 @@ function FinanceSummary() {
         }
       />
       <SummaryCell
-        label="Forecast profit (ex GST)"
-        value={formatDollars(kpis.profit.profitCents)}
-        tone={kpis.profit.profitCents < 0 ? "bad" : "plain"}
+        label={
+          afterOverheads
+            ? "Forecast profit after overheads (ex GST)"
+            : "Forecast profit (ex GST)"
+        }
+        value={formatDollars(profitCents)}
+        tone={profitCents < 0 ? "bad" : "plain"}
         onOpen={() => openView("commitments")}
         openLabel="Open the commitments it is counted from."
         foot={
           <>
-            {kpis.profit.percent === null ? "—" : `${kpis.profit.percent}%`} ·
-            contract less the larger of agreed and billed · no overhead
-            allocation
+            {profitPercent === null ? "—" : `${profitPercent}%`} · contract less
+            the larger of agreed and billed ·{" "}
+            {afterOverheads
+              ? `less ${formatDollars(kpis.profit.overheadCents ?? 0)} of company overheads, allocated by contract value`
+              : "no overhead allocation"}
           </>
         }
       />

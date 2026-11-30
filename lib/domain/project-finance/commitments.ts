@@ -954,6 +954,8 @@ export async function recordBillPayment(
             source: true,
             status: true,
             total: true,
+            withheldAmount: true,
+            withheldTax: true,
           },
           where: { id: input.bill.id },
         })
@@ -966,6 +968,8 @@ export async function recordBillPayment(
             projectId: true,
             status: true,
             total: true,
+            withheldAmount: true,
+            withheldTax: true,
           },
           where: { id: input.bill.id },
         });
@@ -982,9 +986,16 @@ export async function recordBillPayment(
   if (status === "VOIDED" || status === InvoiceStatus.DELETED) {
     throw new DomainTransitionError("This bill was voided.");
   }
-  if (paidCents > toCents(bill.total)) {
+  // Only the approved part is owed: a withheld part is not paid (BILL-06).
+  const payableCents =
+    toCents(bill.total)
+    - toCents(bill.withheldAmount)
+    - toCents(bill.withheldTax);
+  if (paidCents > payableCents) {
     throw new DomainValidationError(
-      "That is more than the bill's total including GST.",
+      payableCents < toCents(bill.total)
+        ? "That is more than the approved part of the bill, including GST. Release the withheld part first if it is being paid."
+        : "That is more than the bill's total including GST.",
       "amountPaid",
     );
   }

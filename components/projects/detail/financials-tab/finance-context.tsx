@@ -32,6 +32,7 @@ export const FINANCE_VIEW_LABELS: Record<FinanceView, string> = {
 export const FINANCE_PARAM = {
   commitment: "fc",
   gst: "fgst",
+  overheads: "foh",
   view: "fin",
 } as const;
 
@@ -44,7 +45,17 @@ export type ActionOutcome =
   | { readonly ok: false; readonly error: string; readonly field?: string };
 
 type FinanceContextValue = {
+  /**
+   * The overview as the views show it: with company overheads shared in when
+   * the switch is on, so the chart, the table, the lowest point and the
+   * drill-through all read the same event set (CALC-02).
+   */
   readonly overview: ProjectFinanceOverview;
+  /** As read, without overheads: what an export or a write starts from. */
+  readonly rawOverview: ProjectFinanceOverview;
+  /** Company overheads are shared into the forecast (only once configured). */
+  readonly showOverheads: boolean;
+  readonly setShowOverheads: (on: boolean) => void;
   readonly projectId: string;
   /** Show amounts inc GST, from the tax each source states. */
   readonly incGst: boolean;
@@ -84,6 +95,7 @@ export function useFinanceUrl() {
     : "cash";
   const selectedCommitment = searchParams.get(FINANCE_PARAM.commitment);
   const incGst = searchParams.get(FINANCE_PARAM.gst) === "inc";
+  const showOverheads = searchParams.get(FINANCE_PARAM.overheads) === "1";
 
   const write = useCallback(
     (changes: Record<string, string | null>) => {
@@ -115,7 +127,19 @@ export function useFinanceUrl() {
     (inc: boolean) => write({ [FINANCE_PARAM.gst]: inc ? "inc" : null }),
     [write],
   );
-  return { incGst, openView, selectedCommitment, setIncGst, view };
+  const setShowOverheads = useCallback(
+    (on: boolean) => write({ [FINANCE_PARAM.overheads]: on ? "1" : null }),
+    [write],
+  );
+  return {
+    incGst,
+    openView,
+    selectedCommitment,
+    setIncGst,
+    setShowOverheads,
+    showOverheads,
+    view,
+  };
 }
 
 export function FinanceProvider({
@@ -156,17 +180,37 @@ export function FinanceProvider({
     },
     [projectId, queryClient],
   );
+  const withOverheads = overview.cash.withOverheads;
+  const showOverheads = url.showOverheads && withOverheads !== null;
+  const shown = useMemo<ProjectFinanceOverview>(
+    () =>
+      showOverheads && withOverheads
+        ? {
+            ...overview,
+            cash: {
+              ...overview.cash,
+              events: [...overview.cash.events, ...withOverheads.events],
+              grid: withOverheads.grid,
+            },
+            kpis: { ...overview.kpis, lowest: withOverheads.lowest },
+          }
+        : overview,
+    [overview, showOverheads, withOverheads],
+  );
   const value = useMemo<FinanceContextValue>(
     () => ({
       incGst: url.incGst,
       openView: url.openView,
-      overview,
+      overview: shown,
       projectId,
+      rawOverview: overview,
       run,
       selectedCommitment: url.selectedCommitment,
       setIncGst: url.setIncGst,
+      setShowOverheads: url.setShowOverheads,
+      showOverheads,
     }),
-    [overview, projectId, run, url],
+    [overview, projectId, run, shown, showOverheads, url],
   );
   return (
     <FinanceContext.Provider value={value}>{children}</FinanceContext.Provider>
@@ -180,6 +224,20 @@ export const SUPPLY_MODE_LABELS = {
   PROJECT_COST: "Project cost",
   SUPPLY_AND_INSTALL: "Supply & install",
   SUPPLY_ONLY: "Supply only",
+} as const;
+
+export const SUPPLIER_ORDER_STATUS_LABELS = {
+  CANCELLED: "Cancelled",
+  DRAFT: "Draft",
+  PLACED: "Placed",
+  SENT: "Emailed",
+} as const;
+
+export const SUPPLIER_ORDER_STATUS_TONES = {
+  CANCELLED: "neutral",
+  DRAFT: "warning",
+  PLACED: "success",
+  SENT: "success",
 } as const;
 
 export const KIND_LABELS = {
@@ -196,6 +254,7 @@ export const CASH_STATUS_LABELS = {
   PAID: "Paid",
   PLANNED: "Committed, not billed",
   RECEIVED: "Received",
+  ALLOCATED: "Allocated, not a project payment",
 } as const;
 
 export const CASH_STATUS_TONES = {
@@ -206,6 +265,7 @@ export const CASH_STATUS_TONES = {
   PAID: "neutral",
   PLANNED: "neutral",
   RECEIVED: "success",
+  ALLOCATED: "neutral",
 } as const;
 
 export const MATERIAL_STATUS_LABELS = {

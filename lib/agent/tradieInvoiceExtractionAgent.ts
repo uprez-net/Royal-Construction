@@ -81,7 +81,7 @@ export const tradieInvoiceExtractionSchema = z.object({
     ),
 });
 
-const SYSTEM_PROMPT = `You read supplier invoices sent to Royal Constructions, an Australian residential builder, by its tradespeople.
+const SYSTEM_PROMPT = `You read supplier invoices sent to Royal Constructions, an Australian residential builder, by its tradespeople and materials suppliers.
 Extract only what is printed on the invoice. Never infer, compute or invent a value: a field that is not printed is null.
 Amounts are Australian dollars. Royal Constructions is always the customer, never the supplier.`;
 
@@ -149,6 +149,20 @@ export async function readTradieInvoiceBytes(input: {
   readonly fileName: string;
   readonly contentType: string;
 }): Promise<TradieInvoiceReading> {
+  return (await readInvoiceBytesWithText(input)).reading;
+}
+
+/**
+ * The same read, with the OCR text it came from. A supplier prints our order
+ * number on its invoice ("Your ref"), and that is matched against the text
+ * itself rather than trusted to the model, which is told to leave purchase
+ * order numbers out of the invoice number.
+ */
+export async function readInvoiceBytesWithText(input: {
+  readonly data: Buffer;
+  readonly fileName: string;
+  readonly contentType: string;
+}): Promise<{ readonly reading: TradieInvoiceReading; readonly text: string }> {
   const text = await ocrFile({
     data: input.data,
     isImage: input.contentType.startsWith("image/"),
@@ -158,6 +172,11 @@ export async function readTradieInvoiceBytes(input: {
   });
   // A photo of the work, or a scan with no printed text, is not an invoice.
   // Throwing here would make the workflow step retry the OCR call.
-  if (!text.trim()) return tradieInvoiceExtractionSchema.parse({});
-  return readInvoiceText(text, input.fileName);
+  if (!text.trim()) {
+    return { reading: tradieInvoiceExtractionSchema.parse({}), text };
+  }
+  return {
+    reading: await readInvoiceText(text, input.fileName),
+    text: text.slice(0, MAX_OCR_CHARS),
+  };
 }

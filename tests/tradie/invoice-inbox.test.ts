@@ -229,7 +229,11 @@ describe("settling an emailed invoice", () => {
     const recorder = recordingDb(pending);
     await confirmEmailedTradieInvoice(
       adminPrincipal(),
-      { inboxId: "inbox-1", invoiceId: "invoice-1", projectId: PROJECT.id },
+      {
+        inboxId: "inbox-1",
+        projectId: PROJECT.id,
+        recorded: { invoiceId: "invoice-1" },
+      },
       recorder.db,
     );
     const [update] = recorder.writes();
@@ -258,8 +262,8 @@ describe("settling an emailed invoice", () => {
       adminPrincipal(),
       {
         inboxId: "inbox-1",
-        invoiceId: "invoice-1",
         projectId: PROJECT.id,
+        recorded: { invoiceId: "invoice-1" },
         version: 3,
       },
       recorder.db,

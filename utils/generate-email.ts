@@ -1201,3 +1201,137 @@ export function generateAllowanceCheckEmail(input: AllowanceCheckEmailInput): {
     }),
   };
 }
+
+export type SupplierOrderEmailInput = {
+  readonly supplierName: string;
+  readonly reference: string;
+  readonly projectName: string;
+  readonly deliveryAddress: string | null;
+  /** YYYY-MM-DD, or null when the supplier is to advise. */
+  readonly deliveryDay: string | null;
+  readonly description: string;
+  readonly lines: readonly {
+    readonly description: string;
+    readonly quantity: number;
+    readonly unitCents: number;
+    readonly totalCents: number;
+  }[];
+  readonly subTotalCents: number;
+  /** The GST the price states; null leaves it to the supplier's invoice. */
+  readonly taxCents: number | null;
+  readonly supplierReference: string | null;
+  readonly notes: string | null;
+  readonly siteManager: SiteManager;
+};
+
+export function supplierOrderSubject(input: {
+  readonly reference: string;
+  readonly projectName: string;
+}): string {
+  return `Purchase order ${input.reference} – ${input.projectName}`;
+}
+
+/**
+ * A purchase order to a supplier: what to supply, where and when, at what
+ * price, and the reference to quote on the invoice. The reference is what
+ * matches the supplier's emailed bill back to this order.
+ */
+export function generateSupplierOrderEmail(input: SupplierOrderEmailInput): {
+  subject: string;
+  html: string;
+} {
+  const subject = supplierOrderSubject(input);
+  const cell = (html: string, right = false) =>
+    `<td style="padding:10px 14px;border-top:1px solid ${RC_COLORS.border};color:${RC_COLORS.text};${right ? "text-align:right;white-space:nowrap;" : ""}">${html}</td>`;
+  const head = (label: string, right = false) =>
+    `<th style="padding:10px 14px;background:${RC_COLORS.dark};color:${RC_COLORS.text};text-align:${right ? "right" : "left"};font-size:14px;">${label}</th>`;
+  const quantity = (value: number) =>
+    Number.isInteger(value)
+      ? String(value)
+      : value.toFixed(3).replace(/0+$/, "");
+  const lines = input.lines
+    .map(
+      (line) => `
+            <tr>
+            ${cell(escapeHtml(line.description))}
+            ${cell(quantity(line.quantity), true)}
+            ${cell(moneyHtml(line.unitCents), true)}
+            ${cell(moneyHtml(line.totalCents), true)}
+            </tr>`,
+    )
+    .join("\n");
+  const totals = [
+    `<tr>${cell("<strong>Total ex GST</strong>")}${cell("")}${cell("")}${cell(`<strong>${moneyHtml(input.subTotalCents)}</strong>`, true)}</tr>`,
+    ...(input.taxCents !== null
+      ? [
+          `<tr>${cell("GST")}${cell("")}${cell("")}${cell(moneyHtml(input.taxCents), true)}</tr>`,
+          `<tr>${cell("<strong>Total inc GST</strong>")}${cell("")}${cell("")}${cell(`<strong>${moneyHtml(input.subTotalCents + input.taxCents)}</strong>`, true)}</tr>`,
+        ]
+      : []),
+  ].join("\n");
+  const sections = `
+            <table width="100%" cellpadding="0" cellspacing="0"
+            style="margin:0 0 32px;border-collapse:collapse;background:${RC_COLORS.card};border:1px solid ${RC_COLORS.border};border-radius:8px;">
+            <tr>${head("Item")}${head("Qty", true)}${head("Unit ex GST", true)}${head("Line ex GST", true)}</tr>
+${lines}
+${totals}
+            </table>
+            <div style="margin:0 0 24px;padding:16px 20px;background:${RC_COLORS.card};border:1px solid ${RC_COLORS.border};border-radius:8px;">
+            <p style="margin:0 0 6px;color:${RC_COLORS.text};font-size:15px;line-height:24px;">
+            Our order number: <strong>${escapeHtml(input.reference)}</strong>
+            </p>
+            <p style="margin:0;color:${RC_COLORS.muted};font-size:14px;line-height:22px;">
+            ${oneLine(`Please quote this order number on your invoice and delivery
+            docket, and email the invoice to us in reply to this email.`)}
+            </p>
+            </div>`;
+  return {
+    subject,
+    html: renderTradieEmail({
+      action: oneLine(`Please reply to confirm the order and the delivery date,
+        or let us know straight away if any item or price is different.`),
+      closing: oneLine(`If you have any questions about this order, please
+        contact the assigned site manager.`),
+      heading: "Purchase Order",
+      intro: [
+        paragraph(`Dear ${escapeHtml(input.supplierName)},`),
+        paragraph(
+          oneLine(`Please supply the following for ${escapeHtml(input.projectName)}.
+          ${input.taxCents === null ? "Prices are ex GST." : ""}`),
+          true,
+        ),
+      ].join("\n"),
+      rows: [
+        { label: "Order number", value: escapeHtml(input.reference) },
+        { label: "Project", value: escapeHtml(input.projectName) },
+        { label: "Order", value: escapeHtml(input.description) },
+        {
+          label: "Deliver to",
+          value: input.deliveryAddress
+            ? escapeHtml(input.deliveryAddress)
+            : "To be confirmed",
+        },
+        {
+          label: "Delivery date",
+          value: input.deliveryDay
+            ? escapeHtml(longDate(input.deliveryDay))
+            : "Please advise",
+        },
+        ...(input.supplierReference
+          ? [
+              {
+                label: "Your quote",
+                value: escapeHtml(input.supplierReference),
+              },
+            ]
+          : []),
+        ...(input.notes
+          ? [{ label: "Notes", value: escapeHtml(input.notes) }]
+          : []),
+      ],
+      sections,
+      siteManager: input.siteManager,
+      subject,
+    }),
+  };
+}

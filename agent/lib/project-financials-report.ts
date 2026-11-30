@@ -92,7 +92,7 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
     projectId: overview.projectId,
     asOf: overview.asOf,
     basis:
-      "Contract, committed and profit figures are ex GST. Cash figures are inc GST where the source states its tax, and say so when it does not; no flat 10% is assumed. contract is the stage claims (the raised claim's amount once it exists, otherwise the contract's schedule) plus approved variations. committed is what every trade package, supplier order and project cost agrees to, approved changes included. forecastCost is, per cost, the larger of agreed and billed; forecastProfit is contract less forecastCost. Bills still in the inbox count nowhere until approved. A stage's client payment is forecast on the completion of its last required activity, then on its claim's due date once the claim is raised.",
+      "Contract, committed and profit figures are ex GST. Cash figures are inc GST where the source states its tax, and say so when it does not; no flat 10% is assumed. contract is the stage claims (the raised claim's amount once it exists, otherwise the contract's schedule) plus approved variations. committed is what every trade package, supplier order and project cost agrees to, approved changes included. forecastCost is, per cost, the larger of agreed and billed; forecastProfit is contract less forecastCost. Bills still in the inbox count nowhere until approved, and a part of a bill the office withheld counts nowhere until released. Company overheads are an allocation of the company's monthly figure by contract value, reported separately and never in cash today; a BAS line (status ALLOCATED) is GST to or from the ATO on its due date, shown only once Finance has set the BAS rule. A stage's client payment is forecast on the completion of its last required activity, then on its claim's due date once the claim is raised.",
     contract: {
       exGst: dollars(kpis.contract.exCents),
       incGst: maybeDollars(kpis.contract.incCents),
@@ -137,6 +137,12 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
       forecastCostExGst: dollars(kpis.profit.costExCents),
       forecastProfitExGst: dollars(kpis.profit.profitCents),
       forecastPercent: kpis.profit.percent,
+      // Null until Finance sets the company's monthly overheads under Admin.
+      overheadsAllocatedExGst: maybeDollars(kpis.profit.overheadCents),
+      forecastProfitAfterOverheadsExGst: maybeDollars(
+        kpis.profit.afterOverheadsCents,
+      ),
+      forecastPercentAfterOverheads: kpis.profit.afterOverheadsPercent,
     },
     cash: {
       today: {
@@ -192,7 +198,8 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
       awaitingApprovalExGst: dollars(bills.pendingCents),
       withNoAmountRead: bills.unknownAmountCount,
       inbox: bills.inbox.slice(0, LIST_LIMIT).map((item) => ({
-        tradie: item.tradieName,
+        from: item.fromName,
+        sender: item.sender,
         invoiceNumber: item.fields.invoiceNumber,
         status: item.status,
         received: item.receivedAt,

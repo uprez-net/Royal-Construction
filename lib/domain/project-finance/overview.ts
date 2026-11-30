@@ -8,6 +8,7 @@ import {
   MilestoneStatus,
   PlannedPaymentStatus,
   ProjectStage,
+  SupplierOrderStatus,
   TradieInvoiceInboxStatus,
   TradieScheduleStatus,
   VariationKind,
@@ -35,7 +36,9 @@ import {
   type Cents,
 } from "../tradies/billing-rules";
 import { bookingTrade } from "../tradies/request-rules";
+import { BAS_ROW_KEY, basEvents, type BasSettings } from "./bas";
 import { addDays, dayKey, type DayKey } from "./calendar";
+import { loadCompanyFinanceForOverview } from "./company-finance";
 import {
   buildCashGrid,
   cashToday,
@@ -63,6 +66,13 @@ import {
   type StageForecast,
 } from "./forecast-dates";
 import { HBCF_COMMITMENT_KEY, tradeCommitmentKey } from "./keys";
+import {
+  OVERHEAD_ROW_KEY,
+  overheadEvents,
+  overheadMonths,
+  type OverheadMonth,
+} from "./overheads";
+import { supplierOrderLines, type SupplierOrderLine } from "./supplier-orders";
 import { resolveStagePrices, stageCommercials } from "./stage-prices";
 
 // The Financials section's one read. Everything the four views, the summary
@@ -87,6 +97,14 @@ export type FinanceCommitment = Omit<CommitmentInput, "bookings"> & {
   /** Activities it touches, for search and the register's activity column. */
   readonly activities: readonly string[];
   readonly materialIds: readonly string[];
+  /** The supplier in the directory it is with, when it is. */
+  readonly supplierId: string | null;
+  /** The supplier order it came from, when it did. */
+  readonly order: {
+    readonly id: string;
+    readonly reference: string;
+    readonly status: SupplierOrderStatus;
+  } | null;
 };
 
 export type FinanceStage = {
@@ -128,8 +146,13 @@ export type FinanceInboxItem = {
   readonly id: string;
   readonly status: "PENDING" | "HELD";
   readonly version: number;
-  readonly tradieId: string;
-  readonly tradieName: string;
+  /** Who sent it: a tradie, or a supplier in the directory. */
+  readonly sender: "TRADIE" | "SUPPLIER";
+  readonly tradieId: string | null;
+  readonly supplierId: string | null;
+  readonly fromName: string;
+  /** The supplier order it quotes, or the supplier's only open one. */
+  readonly order: { readonly id: string; readonly reference: string } | null;
   readonly fromAddress: string;
   readonly subject: string;
   readonly mailbox: string;
@@ -148,7 +171,10 @@ export type FinanceInboxItem = {
     readonly basis: string;
     readonly level: "HIGH" | "MEDIUM" | "LOW";
   } | null;
-  /** The tradie's packages on this project it could be attached to. */
+  /**
+   * What it could be attached to here: the tradie's packages, or for a
+   * supplier, its orders first and then any other supplier order or cost.
+   */
   readonly candidateKeys: readonly string[];
   readonly duplicates: readonly {
     readonly blocking: boolean;
@@ -224,6 +250,29 @@ export type IntegrityCheck = {
   }[];
 };
 
+export type FinanceSupplierOrder = {
+  readonly id: string;
+  readonly version: number;
+  readonly reference: string;
+  readonly status: SupplierOrderStatus;
+  readonly supplierId: string;
+  readonly supplierName: string;
+  readonly supplierEmail: string | null;
+  readonly description: string;
+  readonly lines: readonly SupplierOrderLine[];
+  readonly subTotalCents: Cents;
+  readonly taxCents: Cents | null;
+  readonly deliveryDay: DayKey | null;
+  readonly deliveryAddress: string | null;
+  readonly expectedPaymentDay: DayKey | null;
+  readonly supplierReference: string | null;
+  readonly notes: string | null;
+  readonly commitmentKey: string | null;
+  readonly sentTo: string | null;
+  readonly placedAt: string | null;
+  readonly cancelReason: string | null;
+};
+
 export type FinanceAuditEntry = {
   readonly id: string;
   readonly at: string;
@@ -279,6 +328,10 @@ export type ProjectFinanceOverview = {
       readonly costExCents: Cents;
       readonly profitCents: Cents;
       readonly percent: number | null;
+      /** Over the project's whole build; null with no overhead pool. */
+      readonly overheadCents: Cents | null;
+      readonly afterOverheadsCents: Cents | null;
+      readonly afterOverheadsPercent: number | null;
     };
     readonly cashToday: CashPosition;
     readonly lowest: {
@@ -289,6 +342,19 @@ export type ProjectFinanceOverview = {
   readonly cash: {
     readonly grid: CashGrid;
     readonly events: readonly CashEvent[];
+    /**
+     * The same forecast with company overheads shared in, for the overheads
+     * switch. Null until Finance has entered the overhead pool.
+     */
+    readonly withOverheads: {
+      readonly grid: CashGrid;
+      /** The overhead events only; the rest are `events`. */
+      readonly events: readonly CashEvent[];
+      readonly lowest: {
+        readonly ex: LowestPoint | null;
+        readonly inc: LowestPoint | null;
+      };
+    } | null;
   };
   readonly commitments: readonly FinanceCommitment[];
   readonly bills: {
@@ -299,6 +365,26 @@ export type ProjectFinanceOverview = {
     readonly unknownAmountCount: number;
   };
   readonly materials: readonly FinanceMaterial[];
+  readonly supplierOrders: readonly FinanceSupplierOrder[];
+  /** The live suppliers, for the order and commitment pickers. */
+  readonly suppliers: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly email: string | null;
+    readonly terms: string | null;
+  }[];
+  /** The site's address: where an order delivers to unless it says. */
+  readonly siteAddress: string | null;
+  readonly company: {
+    /** Null until Finance turns BAS timing on under Admin. */
+    readonly bas: BasSettings | null;
+    readonly overheads: {
+      /** False until Finance enters a monthly figure under Admin. */
+      readonly configured: boolean;
+      readonly months: readonly OverheadMonth[];
+      readonly totalCents: Cents;
+    };
+  };
   readonly materialSummary: {
     readonly deliveredCents: Cents;
     readonly orderedCents: Cents;
@@ -410,7 +496,12 @@ function allocationsOf(
 
 export async function getProjectFinanceOverview(
   principal: DomainPrincipal,
-  input: { readonly projectId: string; readonly now?: Date },
+  input: {
+    readonly projectId: string;
+    readonly now?: Date;
+    /** Read with this period instead of the project's own (the export). */
+    readonly period?: FinancialPeriod;
+  },
   db: DomainDb,
 ): Promise<ProjectFinanceOverview> {
   const authorized = await authorizeProjectFinancials(
@@ -434,10 +525,13 @@ export async function getProjectFinanceOverview(
     receipts,
     materials,
     auditRows,
+    orders,
+    supplierRows,
   ] = await Promise.all([
     db.project.findUniqueOrThrow({
       select: {
         id: true,
+        location: true,
         name: true,
         requirements: true,
         startDate: true,
@@ -502,6 +596,9 @@ export async function getProjectFinanceOverview(
         total: true,
         totalTax: true,
         tradie: { select: { id: true, name: true } },
+        withheldAmount: true,
+        withheldReason: true,
+        withheldTax: true,
       },
       where: { projectId },
     }),
@@ -525,6 +622,8 @@ export async function getProjectFinanceOverview(
         status: true,
         subTotal: true,
         subject: true,
+        supplier: { select: { id: true, name: true } },
+        supplierOrder: { select: { id: true, reference: true } },
         total: true,
         totalTax: true,
         tradie: { select: { id: true, name: true } },
@@ -581,6 +680,9 @@ export async function getProjectFinanceOverview(
         plannedPayments: {
           where: { status: PlannedPaymentStatus.PLANNED },
         },
+        supplierOrder: {
+          select: { id: true, reference: true, status: true },
+        },
       },
       where: { projectId },
     }),
@@ -596,6 +698,16 @@ export async function getProjectFinanceOverview(
       orderBy: { createdAt: "desc" },
       take: 80,
       where: { projectId },
+    }),
+    db.supplierOrder.findMany({
+      include: { supplier: { select: { email: true, name: true } } },
+      orderBy: { createdAt: "desc" },
+      where: { projectId },
+    }),
+    db.supplier.findMany({
+      orderBy: { name: "asc" },
+      select: { email: true, id: true, name: true, terms: true },
+      where: { archivedAt: null },
     }),
   ]);
 
@@ -734,10 +846,8 @@ export async function getProjectFinanceOverview(
     paymentReference: invoice.paymentReference,
     recordedAt: invoice.createdAt.toISOString(),
     source: invoice.source,
-    subTotalCents: toCents(invoice.subTotal),
-    taxCents: toCents(invoice.totalTax),
-    totalCents: toCents(invoice.total),
     type: "TRADIE_INVOICE",
+    ...approvedPart(invoice),
   });
 
   type TradeGroup = {
@@ -856,6 +966,8 @@ export async function getProjectFinanceOverview(
   const commitmentInputs: (CommitmentInput & {
     label: string;
     bookings: (CommitmentBookingInput & { label: string })[];
+    supplierId: string | null;
+    order: FinanceCommitment["order"];
   })[] = [];
 
   for (const group of trades.values()) {
@@ -877,7 +989,9 @@ export async function getProjectFinanceOverview(
       source: CommitmentSource.BOOKINGS,
       sourceBaseCents: baseCents,
       supplierEmail: null,
+      supplierId: null,
       supplierName: null,
+      order: null,
       supplyMode: row?.supplyMode ?? null,
       trade: group.trade,
       tradieId: group.tradieId,
@@ -915,7 +1029,9 @@ export async function getProjectFinanceOverview(
       sourceBaseCents: null,
       sourceFileId: hbcfRow?.sourceFileId ?? hbcfDocuments[0]?.fileId ?? null,
       supplierEmail: hbcfRow?.supplierEmail ?? null,
+      supplierId: hbcfRow?.supplierId ?? null,
       supplierName: hbcfRow?.supplierName ?? "icare HBCF",
+      order: null,
       supplyMode: hbcfRow?.supplyMode ?? "PROJECT_COST",
       trade: null,
       tradieId: null,
@@ -951,13 +1067,16 @@ export async function getProjectFinanceOverview(
       key: row.sourceKey ?? row.id,
       kind: row.kind,
       label:
-        row.supplierName && row.supplierName !== row.description
+        (row.supplierOrder ? `${row.supplierOrder.reference} · ` : "")
+        + (row.supplierName && row.supplierName !== row.description
           ? `${row.description} · ${row.supplierName}`
-          : row.description,
+          : row.description),
       source: row.source,
       sourceBaseCents: null,
       supplierEmail: row.supplierEmail,
+      supplierId: row.supplierId,
       supplierName: row.supplierName,
+      order: row.supplierOrder,
       supplyMode: row.supplyMode,
       trade: row.trade,
       tradieId: row.tradieId,
@@ -1018,6 +1137,31 @@ export async function getProjectFinanceOverview(
     );
   }
 
+  // ---- company allocations: BAS and overheads ------------------------------
+  const company = await loadCompanyFinanceForOverview(db, day);
+  if (company.bas) {
+    const bas = basEvents(events, company.bas);
+    if (bas.length > 0) {
+      rows.push({
+        commitmentKey: null,
+        group: "TAX",
+        key: BAS_ROW_KEY,
+        label: "GST to the ATO (BAS)",
+        stage: null,
+      });
+      events.push(...bas);
+    }
+  }
+  const overheadByMonth = overheadMonths({
+    projectId,
+    projects: company.projects,
+    rates: company.rates,
+  });
+  const overheadTotalCents = overheadByMonth.reduce(
+    (t, m) => t + m.allocatedCents,
+    0,
+  );
+
   const opening =
     settings?.openingBalance !== null
     && settings?.openingBalance !== undefined
@@ -1028,21 +1172,65 @@ export async function getProjectFinanceOverview(
           source: settings.openingBalanceSource,
         }
       : null;
-  const grid = buildCashGrid({
-    asOf,
-    events,
-    firstDay: projectStart,
-    horizonWeeks: settings?.horizonWeeks ?? 26,
-    opening,
-    period: settings?.period ?? FinancialPeriod.WEEKLY,
-    rows,
-  });
+  const period = input.period ?? settings?.period ?? FinancialPeriod.WEEKLY;
+  const gridOf = (
+    gridRows: readonly CashRow[],
+    gridEvents: readonly CashEvent[],
+  ) =>
+    buildCashGrid({
+      asOf,
+      events: gridEvents,
+      firstDay: projectStart,
+      horizonWeeks: settings?.horizonWeeks ?? 26,
+      opening,
+      period,
+      rows: gridRows,
+    });
+  const grid = gridOf(rows, events);
+  let withOverheads: ProjectFinanceOverview["cash"]["withOverheads"] = null;
+  if (company.rates.length > 0) {
+    const overheads = overheadEvents(overheadByMonth);
+    const allEvents = [...events, ...overheads];
+    const overheadGrid = gridOf(
+      [
+        ...rows,
+        {
+          commitmentKey: null,
+          group: "OVERHEAD",
+          key: OVERHEAD_ROW_KEY,
+          label: "Company overheads (allocated)",
+          stage: null,
+        },
+      ],
+      allEvents,
+    );
+    withOverheads = {
+      events: overheads,
+      grid: overheadGrid,
+      lowest: {
+        ex: lowestPoint(overheadGrid, allEvents, "EX_GST"),
+        inc: lowestPoint(overheadGrid, allEvents, "INC_GST"),
+      },
+    };
+  }
 
   // ---- bills inbox --------------------------------------------------------
   const candidatesFor = (tradieId: string) =>
     commitments
       .filter((c) => c.kind === CommitmentKind.TRADE && c.tradieId === tradieId)
       .map((c) => c.key);
+  // A supplier's bill: its own orders and commitments first, then any other
+  // non-trade commitment not tied to another supplier (one typed by hand).
+  const supplierCandidates = (supplierId: string) => [
+    ...commitments
+      .filter(
+        (c) => c.kind !== CommitmentKind.TRADE && c.supplierId === supplierId,
+      )
+      .map((c) => c.key),
+    ...commitments
+      .filter((c) => c.kind !== CommitmentKind.TRADE && c.supplierId === null)
+      .map((c) => c.key),
+  ];
   const recordedNumbers = new Map<string, string>();
   for (const invoice of countedInvoices) {
     if (invoice.invoiceNumber) {
@@ -1062,12 +1250,54 @@ export async function getProjectFinanceOverview(
       totalCents: cents(entry.total),
       totalTaxCents: cents(entry.totalTax),
     };
-    const candidateKeys = candidatesFor(entry.tradie.id);
+    const base = {
+      confidence: inboxConfidence(fields),
+      correctedAt: entry.correctedAt?.toISOString() ?? null,
+      documentName: entry.documentName,
+      documentUrl: entry.documentUrl,
+      fields,
+      fromAddress: entry.fromAddress,
+      id: entry.id,
+      lines: inboxLinesOf(entry.lineItems),
+      mailbox: entry.mailbox,
+      original: inboxFieldsOf(entry.extracted),
+      reason: entry.reason,
+      receivedAt: entry.receivedAt.toISOString(),
+      status:
+        entry.status === TradieInvoiceInboxStatus.HELD
+          ? ("HELD" as const)
+          : ("PENDING" as const),
+      subject: entry.subject,
+      version: entry.version,
+    };
+    return entry.supplier
+      ? {
+          ...base,
+          ...supplierInboxParts(entry.supplier, entry.supplierOrder, fields),
+        }
+      : {
+          ...base,
+          ...tradieInboxParts(
+            entry.tradie!,
+            entry.scheduleId,
+            entry.invoiceNumber,
+            entry.id,
+            fields,
+          ),
+        };
+  });
+
+  function tradieInboxParts(
+    tradie: { id: string; name: string },
+    scheduleId: string | null,
+    invoiceNumber: string | null,
+    entryId: string,
+    fields: InboxFields,
+  ) {
+    const candidateKeys = candidatesFor(tradie.id);
     let suggestion: FinanceInboxItem["suggestion"] = null;
-    const placed = entry.scheduleId
-      ? commitments.find((c) =>
-          c.bookings.some((b) => b.id === entry.scheduleId),
-        )
+    const placed = scheduleId
+      ? commitments.find((c) => c.bookings.some((b) => b.id === scheduleId))
       : undefined;
     if (placed) {
       suggestion = {
@@ -1075,7 +1305,7 @@ export async function getProjectFinanceOverview(
           "Matched to the booking when the email arrived (its reference, or the tradie's only booking).",
         commitmentKey: placed.key,
         level: "HIGH",
-        scheduleId: entry.scheduleId,
+        scheduleId,
       };
     } else if (candidateKeys.length === 1) {
       const only = commitmentByKey.get(candidateKeys[0])!;
@@ -1103,38 +1333,38 @@ export async function getProjectFinanceOverview(
       }
     }
     const duplicates: FinanceInboxItem["duplicates"][number][] = [];
-    if (entry.invoiceNumber) {
+    if (invoiceNumber) {
       const recorded = recordedNumbers.get(
-        `${entry.tradie.id}:${entry.invoiceNumber.trim().toLowerCase()}`,
+        `${tradie.id}:${invoiceNumber.trim().toLowerCase()}`,
       );
       if (recorded) {
         duplicates.push({
           blocking: true,
-          label: `${entry.tradie.name}'s invoice ${recorded} is already recorded.`,
+          label: `${tradie.name}'s invoice ${recorded} is already recorded.`,
         });
       }
       const twin = inbox.find(
         (other) =>
-          other.id !== entry.id
-          && other.tradie.id === entry.tradie.id
+          other.id !== entryId
+          && other.tradie?.id === tradie.id
           && other.invoiceNumber?.trim().toLowerCase()
-            === entry.invoiceNumber!.trim().toLowerCase(),
+            === invoiceNumber.trim().toLowerCase(),
       );
       if (twin) {
         duplicates.push({
           blocking: false,
-          label: `Another emailed copy of ${entry.invoiceNumber} is waiting here too.`,
+          label: `Another emailed copy of ${invoiceNumber} is waiting here too.`,
         });
       }
     }
     if (fields.subTotalCents !== null && fields.issuedDate) {
       const sameAmount = countedInvoices.find(
         (invoice) =>
-          invoice.tradie.id === entry.tradie.id
+          invoice.tradie.id === tradie.id
           && toCents(invoice.subTotal) === fields.subTotalCents
           && day(invoice.issuedDate) === fields.issuedDate
           && invoice.invoiceNumber?.trim().toLowerCase()
-            !== entry.invoiceNumber?.trim().toLowerCase(),
+            !== invoiceNumber?.trim().toLowerCase(),
       );
       if (sameAmount) {
         duplicates.push({
@@ -1145,28 +1375,98 @@ export async function getProjectFinanceOverview(
     }
     return {
       candidateKeys,
-      confidence: inboxConfidence(fields),
-      correctedAt: entry.correctedAt?.toISOString() ?? null,
-      documentName: entry.documentName,
-      documentUrl: entry.documentUrl,
       duplicates,
-      fields,
-      fromAddress: entry.fromAddress,
-      id: entry.id,
-      lines: inboxLinesOf(entry.lineItems),
-      mailbox: entry.mailbox,
-      original: inboxFieldsOf(entry.extracted),
-      reason: entry.reason,
-      receivedAt: entry.receivedAt.toISOString(),
-      status:
-        entry.status === TradieInvoiceInboxStatus.HELD ? "HELD" : "PENDING",
-      subject: entry.subject,
+      fromName: tradie.name,
+      order: null,
+      sender: "TRADIE" as const,
       suggestion,
-      tradieId: entry.tradie.id,
-      tradieName: entry.tradie.name,
-      version: entry.version,
+      supplierId: null,
+      tradieId: tradie.id,
     };
-  });
+  }
+
+  function supplierInboxParts(
+    supplier: { id: string; name: string },
+    order: { id: string; reference: string } | null,
+    fields: InboxFields,
+  ) {
+    const candidateKeys = supplierCandidates(supplier.id);
+    const own = commitments.filter(
+      (c) => c.kind !== CommitmentKind.TRADE && c.supplierId === supplier.id,
+    );
+    let suggestion: FinanceInboxItem["suggestion"] = null;
+    const ordered = order
+      ? commitments.find((c) => c.order?.id === order.id)
+      : undefined;
+    if (ordered) {
+      suggestion = {
+        basis: `It quotes order ${order!.reference}, or it is the supplier's only open order.`,
+        commitmentKey: ordered.key,
+        level: "HIGH",
+        scheduleId: null,
+      };
+    } else if (own.length === 1) {
+      suggestion = {
+        basis: "The supplier's only order or cost on this project.",
+        commitmentKey: own[0].key,
+        level: "MEDIUM",
+        scheduleId: null,
+      };
+    } else if (own.length > 1 && fields.subTotalCents !== null) {
+      const amount = fields.subTotalCents;
+      const fit = own
+        .filter((c) => c.figures.leftToBillCents >= amount)
+        .sort(
+          (a, b) => a.figures.leftToBillCents - b.figures.leftToBillCents,
+        )[0];
+      if (fit) {
+        suggestion = {
+          basis: `The amount fits what is left to bill on ${fit.label}; the supplier has ${own.length} orders here.`,
+          commitmentKey: fit.key,
+          level: "LOW",
+          scheduleId: null,
+        };
+      }
+    }
+    const duplicates: FinanceInboxItem["duplicates"][number][] = [];
+    const bills = own.flatMap((c) => c.bills);
+    const number = fields.invoiceNumber?.trim().toLowerCase();
+    if (number) {
+      const recorded = bills.find(
+        (b) => b.invoiceNumber?.trim().toLowerCase() === number,
+      );
+      if (recorded) {
+        duplicates.push({
+          blocking: true,
+          label: `${supplier.name}'s invoice ${recorded.invoiceNumber} is already recorded.`,
+        });
+      }
+    }
+    if (fields.subTotalCents !== null && fields.issuedDate) {
+      const same = bills.find(
+        (b) =>
+          b.invoicedSubTotalCents === fields.subTotalCents
+          && b.issuedDay === fields.issuedDate
+          && b.invoiceNumber?.trim().toLowerCase() !== number,
+      );
+      if (same) {
+        duplicates.push({
+          blocking: false,
+          label: `Same amount and date as ${same.invoiceNumber ?? "a recorded bill"} from this supplier.`,
+        });
+      }
+    }
+    return {
+      candidateKeys,
+      duplicates,
+      fromName: supplier.name,
+      order: order ? { id: order.id, reference: order.reference } : null,
+      sender: "SUPPLIER" as const,
+      suggestion,
+      supplierId: supplier.id,
+      tradieId: null,
+    };
+  }
 
   const unallocated: FinanceUnallocatedBill[] = countedInvoices
     .filter((invoice) => !invoice.scheduleId)
@@ -1356,6 +1656,13 @@ export async function getProjectFinanceOverview(
     (s) => !s.fromContract && s.contractExCents !== null,
   );
   const duplicateMaterials = financeMaterials.filter((m) => m.duplicateRisk);
+  const withheldCommitments = commitments.filter((c) =>
+    c.bills.some((b) => b.withheldCents > 0),
+  );
+  const withheldCents = withheldCommitments.reduce(
+    (t, c) => t + c.bills.reduce((u, b) => u + b.withheldCents, 0),
+    0,
+  );
   const unallocatedCents = unallocated.reduce((t, b) => t + b.subTotalCents, 0);
   const dollars = (value: Cents) =>
     `$${Math.round(Math.abs(value) / 100).toLocaleString("en-AU")}`;
@@ -1476,6 +1783,21 @@ export async function getProjectFinanceOverview(
           },
         ]
       : []),
+    ...(withheldCommitments.length
+      ? [
+          {
+            cents: withheldCents,
+            code: "WITHHELD",
+            count: withheldCommitments.length,
+            detail:
+              "Part of a bill not approved: not billed, not due and not in the forecast. It stays here until it is released, or the sender's bill is corrected.",
+            label: `${dollars(withheldCents)} of bills withheld on ${withheldCommitments.length} commitment${withheldCommitments.length === 1 ? "" : "s"}`,
+            ok: false,
+            targets: commitmentTargets(withheldCommitments),
+            tone: "warning" as const,
+          },
+        ]
+      : []),
     ...(duplicateMaterials.length
       ? [
           {
@@ -1545,8 +1867,16 @@ export async function getProjectFinanceOverview(
       unallocated,
       unknownAmountCount,
     },
-    cash: { events, grid },
+    cash: { events, grid, withOverheads },
     commitments,
+    company: {
+      bas: company.bas,
+      overheads: {
+        configured: company.rates.length > 0,
+        months: overheadByMonth,
+        totalCents: overheadTotalCents,
+      },
+    },
     contract: {
       gstIncluded,
       readable: commercials.ok,
@@ -1603,6 +1933,19 @@ export async function getProjectFinanceOverview(
             : null,
         profitCents: contractExCents - costExCents,
         revenueExCents: contractExCents,
+        overheadCents: company.rates.length > 0 ? overheadTotalCents : null,
+        afterOverheadsCents:
+          company.rates.length > 0
+            ? contractExCents - costExCents - overheadTotalCents
+            : null,
+        afterOverheadsPercent:
+          company.rates.length > 0 && contractExCents > 0
+            ? Math.round(
+                ((contractExCents - costExCents - overheadTotalCents)
+                  / contractExCents)
+                  * 1000,
+              ) / 10
+            : null,
       },
     },
     materialSummary,
@@ -1612,12 +1955,36 @@ export async function getProjectFinanceOverview(
       .map((m) => ({ id: m.id, name: m.name, stage: m.projectStage })),
     projectId,
     projectName: project.name,
+    siteAddress: project.location || null,
+    supplierOrders: orders.map((order) => ({
+      cancelReason: order.cancelReason,
+      commitmentKey: order.commitmentId,
+      deliveryAddress: order.deliveryAddress,
+      deliveryDay: day(order.deliveryDate),
+      description: order.description,
+      expectedPaymentDay: day(order.expectedPaymentDate),
+      id: order.id,
+      lines: supplierOrderLines(order.lines),
+      notes: order.notes,
+      placedAt: order.placedAt?.toISOString() ?? null,
+      reference: order.reference,
+      sentTo: order.sentTo,
+      status: order.status,
+      subTotalCents: toCents(order.subTotal),
+      supplierEmail: order.supplier.email,
+      supplierId: order.supplierId,
+      supplierName: order.supplier.name,
+      supplierReference: order.supplierReference,
+      taxCents: cents(order.totalTax),
+      version: order.version,
+    })),
+    suppliers: supplierRows,
     settings: {
       horizonWeeks: settings?.horizonWeeks ?? 26,
       openingBalanceCents: cents(settings?.openingBalance),
       openingDay: day(settings?.openingBalanceDate),
       openingSource: settings?.openingBalanceSource ?? null,
-      period: settings?.period ?? FinancialPeriod.WEEKLY,
+      period,
       version: settings?.version ?? 0,
     },
     timeZone,
@@ -1639,6 +2006,9 @@ function commitmentBill(
     documentUrl: string | null;
     documentName: string | null;
     createdAt: Date;
+    withheldAmount: { toString(): string };
+    withheldTax: { toString(): string };
+    withheldReason: string | null;
   },
   day: (value: Date | null | undefined) => DayKey | null,
 ): CommitmentBillInput {
@@ -1655,9 +2025,32 @@ function commitmentBill(
     paymentReference: bill.paymentReference,
     recordedAt: bill.createdAt.toISOString(),
     source: "MANUAL",
-    subTotalCents: toCents(bill.subTotal),
-    taxCents: toCents(bill.totalTax),
-    totalCents: toCents(bill.total),
     type: "COMMITMENT_BILL",
+    ...approvedPart(bill),
+  };
+}
+
+/**
+ * A bill's figures as the project counts them: what it charges less what is
+ * withheld from it, with the invoiced amount and the withheld part beside.
+ */
+function approvedPart(bill: {
+  subTotal: { toString(): string };
+  totalTax: { toString(): string };
+  total: { toString(): string };
+  withheldAmount: { toString(): string };
+  withheldTax: { toString(): string };
+  withheldReason: string | null;
+}) {
+  const withheldCents = toCents(bill.withheldAmount);
+  const withheldTaxCents = toCents(bill.withheldTax);
+  return {
+    invoicedSubTotalCents: toCents(bill.subTotal),
+    subTotalCents: toCents(bill.subTotal) - withheldCents,
+    taxCents: toCents(bill.totalTax) - withheldTaxCents,
+    totalCents: toCents(bill.total) - withheldCents - withheldTaxCents,
+    withheldCents,
+    withheldReason: bill.withheldReason,
+    withheldTaxCents,
   };
 }

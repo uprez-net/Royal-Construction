@@ -37,6 +37,10 @@ import { extractTradieRefToken } from "./reply-reference";
 // Why not record it straight away: the reading is OCR and a model, and a
 // wrong amount or the wrong booking would quietly move a job's margin with
 // nobody having looked. The office is three people; one look is cheap.
+//
+// A supplier's emailed bill lands in the same table (supplierId instead of
+// tradieId, lib/domain/suppliers/bill-inbox.ts), so holding, rejecting,
+// correcting and settling an entry is one rule whoever sent it.
 
 /** Larger than any real invoice; bounds what one workflow step downloads. */
 export const EMAILED_INVOICE_MAX_BYTES = 20 * 1024 * 1024;
@@ -99,7 +103,8 @@ export function invoiceAttachmentCandidates(
   });
 }
 
-function requireInternal(principal: DomainPrincipal) {
+/** Only the inbound mail workflow (a system principal) queues a bill. */
+export function requireInternal(principal: DomainPrincipal) {
   if (!isInternalPrincipal(principal)) {
     throw new DomainAuthorizationError(
       "Emailed invoices are only queued by the inbound mail workflow.",
@@ -190,7 +195,8 @@ export type QueueEmailedInvoiceOutcome =
   /** The tradie's invoice with this number is already recorded. */
   | { readonly outcome: "already-recorded" };
 
-function day(value: string | null): Date | null {
+/** A YYYY-MM-DD the reader gave, or null when it is not a real date. */
+export function inboxDay(value: string | null): Date | null {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   // A date the reader got wrong (2026-13-01, or 2026-02-31, which Date rolls
   // into March) is left for the office to fill in, never stored or thrown on.
@@ -201,7 +207,8 @@ function day(value: string | null): Date | null {
     : null;
 }
 
-function money(value: number | null): Prisma.Decimal | null {
+/** Dollars the reader gave, or null when missing or negative. */
+export function inboxMoney(value: number | null): Prisma.Decimal | null {
   return value !== null && Number.isFinite(value) && value >= 0
     ? new Prisma.Decimal(toCents(value)).div(100)
     : null;
@@ -244,55 +251,71 @@ export async function queueEmailedTradieInvoice(
     if (recorded) return { outcome: "already-recorded" };
   }
 
+  return insertInboxEntry(
+    {
+      attachmentId: input.attachmentId,
+      documentName: input.document.name,
+      documentUrl: input.document.url,
+      dueDate: inboxDay(input.dueDate),
+      fromAddress: input.fromAddress,
+      graphMessageId: input.graphMessageId,
+      invoiceNumber,
+      issuedDate: inboxDay(input.issuedDate),
+      lineItems: inboxLineItems(input.lineItems),
+      mailbox:
+        input.mailbox === "admin" ? GraphMailbox.ADMIN : GraphMailbox.BUSINESS,
+      projectId: input.projectId,
+      receivedAt: input.receivedAt,
+      scheduleId: input.scheduleId,
+      subTotal: inboxMoney(input.subTotal),
+      subject: input.subject.slice(0, 500),
+      total: inboxMoney(input.total),
+      totalTax: inboxMoney(input.totalTax),
+      tradieId: input.tradieId,
+    },
+    db,
+  );
+}
+
+/** The lines read off a bill, bounded and cleaned for the JSON column. */
+export function inboxLineItems(
+  lines: QueueEmailedInvoiceInput["lineItems"],
+): Prisma.InputJsonValue | undefined {
+  if (!lines?.length) return undefined;
+  return lines.slice(0, 60).map((line) => ({
+    amount:
+      line.amount !== null && Number.isFinite(line.amount) ? line.amount : null,
+    description: line.description.slice(0, 300),
+    tax: line.tax !== null && Number.isFinite(line.tax) ? line.tax : null,
+  }));
+}
+
+/**
+ * Write one inbox entry. Safe to run twice for the same attachment: the email
+ * and attachment ids are unique together, and two deliveries of one
+ * notification racing past the caller's read land on the first one's row.
+ */
+export async function insertInboxEntry(
+  data: Prisma.TradieInvoiceInboxUncheckedCreateInput,
+  db: DomainDb,
+): Promise<
+  | { readonly outcome: "queued"; readonly inboxId: string }
+  | { readonly outcome: "already-queued"; readonly inboxId: string }
+> {
   try {
     const created = await db.tradieInvoiceInbox.create({
-      data: {
-        attachmentId: input.attachmentId,
-        documentName: input.document.name,
-        documentUrl: input.document.url,
-        dueDate: day(input.dueDate),
-        fromAddress: input.fromAddress,
-        graphMessageId: input.graphMessageId,
-        invoiceNumber,
-        issuedDate: day(input.issuedDate),
-        lineItems: input.lineItems?.length
-          ? input.lineItems.slice(0, 60).map((line) => ({
-              amount:
-                line.amount !== null && Number.isFinite(line.amount)
-                  ? line.amount
-                  : null,
-              description: line.description.slice(0, 300),
-              tax:
-                line.tax !== null && Number.isFinite(line.tax)
-                  ? line.tax
-                  : null,
-            }))
-          : undefined,
-        mailbox:
-          input.mailbox === "admin"
-            ? GraphMailbox.ADMIN
-            : GraphMailbox.BUSINESS,
-        projectId: input.projectId,
-        receivedAt: input.receivedAt,
-        scheduleId: input.scheduleId,
-        subTotal: money(input.subTotal),
-        subject: input.subject.slice(0, 500),
-        total: money(input.total),
-        totalTax: money(input.totalTax),
-        tradieId: input.tradieId,
-      },
+      data,
       select: { id: true },
     });
     return { inboxId: created.id, outcome: "queued" };
   } catch (error) {
-    // Two deliveries of one notification racing past the read above.
     if (error instanceof Error && "code" in error && error.code === "P2002") {
       const raced = await db.tradieInvoiceInbox.findUnique({
         select: { id: true },
         where: {
           graphMessageId_attachmentId: {
-            attachmentId: input.attachmentId,
-            graphMessageId: input.graphMessageId,
+            attachmentId: data.attachmentId,
+            graphMessageId: data.graphMessageId,
           },
         },
       });
@@ -328,6 +351,7 @@ export async function undecidedInboxEntry(
   await authorizeProject(principal, input.projectId, db);
   const entry = await db.tradieInvoiceInbox.findUnique({
     select: {
+      commitmentBillId: true,
       documentName: true,
       documentUrl: true,
       dueDate: true,
@@ -341,6 +365,8 @@ export async function undecidedInboxEntry(
       scheduleId: true,
       status: true,
       subTotal: true,
+      supplierId: true,
+      supplierOrderId: true,
       total: true,
       totalTax: true,
       tradieId: true,
@@ -373,6 +399,7 @@ async function settle(
   data: {
     status: TradieInvoiceInboxStatus;
     invoiceId?: string;
+    commitmentBillId?: string;
     reason?: string | null;
   },
   db: DomainDb,
@@ -401,28 +428,39 @@ async function settle(
 }
 
 /**
- * Mark an emailed invoice as recorded. Called in the same transaction as the
- * `recordTradieInvoice` that recorded it, so a refusal here undoes that too.
+ * Mark an emailed bill as recorded: a tradie's as the TradieInvoice
+ * `recordTradieInvoice` wrote, a supplier's as its CommitmentBill. Called in
+ * the same transaction as that write, so a refusal here undoes it too.
  */
 export async function confirmEmailedTradieInvoice(
   principal: DomainPrincipal,
   input: {
     readonly projectId: string;
     readonly inboxId: string;
-    readonly invoiceId: string;
+    /** The record it became: exactly one, matching who sent it. */
+    readonly recorded:
+      | { readonly invoiceId: string }
+      | { readonly commitmentBillId: string };
     /** The version the reviewer approved, when they read one. */
     readonly version?: number;
   },
   db: DomainDb,
 ): Promise<void> {
   const entry = await undecidedInboxEntry(principal, input, db);
+  const supplier = "commitmentBillId" in input.recorded;
+  if (supplier !== Boolean(entry.supplierId)) {
+    throw new DomainTransitionError(
+      supplier
+        ? "A tradie's bill is recorded on their booking, not on a supplier commitment."
+        : "A supplier's bill is recorded on its commitment, not on a tradie's booking.",
+      entry.status,
+      TradieInvoiceInboxStatus.CONFIRMED,
+    );
+  }
   await settle(
     principal,
     entry.id,
-    {
-      invoiceId: input.invoiceId,
-      status: TradieInvoiceInboxStatus.CONFIRMED,
-    },
+    { ...input.recorded, status: TradieInvoiceInboxStatus.CONFIRMED },
     db,
     input.version,
   );

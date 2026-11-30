@@ -11,7 +11,8 @@ import { attributionUserId, type DomainPrincipal } from "../principal";
 export type FinancialAuditChannel = "APP" | "EVE" | "XERO" | "EMAIL" | "SYSTEM";
 
 export type FinancialAuditEntry = {
-  readonly projectId: string;
+  /** Null for a company-wide change: a supplier, the overhead pool, BAS. */
+  readonly projectId: string | null;
   readonly recordType:
     | "COMMITMENT"
     | "COMMITMENT_CHANGE"
@@ -21,7 +22,11 @@ export type FinancialAuditEntry = {
     | "BILL_INBOX"
     | "CLIENT_RECEIPT"
     | "MATERIAL"
-    | "SETTINGS";
+    | "SETTINGS"
+    | "SUPPLIER"
+    | "SUPPLIER_ORDER"
+    | "OVERHEAD_RATE"
+    | "COMPANY_SETTINGS";
   readonly recordId: string;
   readonly action: string;
   readonly before?: unknown;

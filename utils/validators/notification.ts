@@ -110,6 +110,18 @@ export const notificationSchemas = {
     days: z.number().int().min(1),
   }),
 
+  supplierBillEmailed: z.object({
+    projectId: z.string(),
+    projectName: z.string(),
+    supplierName: z.string(),
+    count: z.number().int().min(1),
+  }),
+
+  supplierBillEmailUnmatched: z.object({
+    supplierName: z.string(),
+    subject: z.string(),
+  }),
+
   tradieInvoiceEmailUnmatched: z.object({
     tradieId: z.string(),
     tradieName: z.string(),

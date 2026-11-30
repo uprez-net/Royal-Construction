@@ -18,8 +18,17 @@ import {
   matchUnplacedBill,
   recordPackageBill,
   rejectInboxBill,
+  setBillWithheld,
   voidPackageBill,
 } from "@/lib/domain/project-finance/bills";
+import {
+  cancelSupplierOrder,
+  placeSupplierOrder,
+  prepareSupplierOrderEmail,
+  saveSupplierOrderDraft,
+  sendSupplierOrder,
+  type SupplierOrderEmail,
+} from "@/lib/domain/project-finance/supplier-orders";
 import {
   addCommitmentChange,
   addPlannedPayment,
@@ -104,6 +113,12 @@ import {
   updatePlanSchema,
   voidBillSchema,
   voidReceiptSchema,
+  withholdBillSchema,
+  saveSupplierOrderSchema,
+  supplierOrderRefSchema,
+  placeSupplierOrderSchema,
+  sendSupplierOrderSchema,
+  cancelSupplierOrderSchema,
 } from "@/utils/validators/project-finance";
 
 import { getUserByClerkIdCached } from "./user";
@@ -337,6 +352,14 @@ export async function approveInboxBillAction(raw: unknown) {
     return approveInboxBill(principal, input, prisma, {
       documentStoreId: storeId(),
     });
+  });
+}
+
+/** Withhold part of a recorded bill, change it, or release it (amount 0). */
+export async function setBillWithheldAction(raw: unknown) {
+  return answer(async (principal) => {
+    const input = parse(withholdBillSchema, raw);
+    return prisma.$transaction((tx) => setBillWithheld(principal, input, tx));
   });
 }
 
@@ -624,4 +647,90 @@ export async function updateFinancialSettingsAction(raw: unknown) {
       updateFinancialSettings(principal, input, tx),
     );
   });
+}
+
+// ---- supplier orders ---------------------------------------------------------------
+
+export async function saveSupplierOrderAction(raw: unknown) {
+  return answer(async (principal) => {
+    const input = parse(saveSupplierOrderSchema, raw);
+    return prisma.$transaction((tx) =>
+      saveSupplierOrderDraft(principal, input, tx),
+    );
+  });
+}
+
+export async function placeSupplierOrderAction(raw: unknown) {
+  return answer(async (principal) => {
+    const input = parse(placeSupplierOrderSchema, raw);
+    return placeSupplierOrder(principal, input, prisma);
+  });
+}
+
+export async function cancelSupplierOrderAction(raw: unknown) {
+  return answer(async (principal) => {
+    const input = parse(cancelSupplierOrderSchema, raw);
+    return cancelSupplierOrder(principal, input, prisma);
+  });
+}
+
+export type SupplierOrderEmailPreviewResult =
+  | { readonly ok: true; readonly email: SupplierOrderEmail }
+  | DomainActionFailure;
+
+/** The order email exactly as it would go, for the dialog to show first. */
+export async function previewSupplierOrderEmailAction(
+  raw: unknown,
+): Promise<SupplierOrderEmailPreviewResult> {
+  try {
+    const principal = await caller();
+    const input = parse(supplierOrderRefSchema, raw);
+    const email = await prepareSupplierOrderEmail(principal, input, prisma);
+    return { email, ok: true };
+  } catch (error) {
+    const failure = domainActionFailure(error);
+    if (failure) return failure;
+    throw error;
+  }
+}
+
+export type SupplierOrderSendResult =
+  | {
+      readonly ok: true;
+      readonly to: string;
+      /** This attempt had already gone out; nothing was sent again. */
+      readonly alreadySent: boolean;
+      readonly overview: ProjectFinanceOverview;
+    }
+  | DomainActionFailure;
+
+/**
+ * Email the order and place it. The dialog keeps `attemptKey` until a send
+ * succeeds, so a retry after no answer is the same email, not a second order.
+ */
+export async function sendSupplierOrderAction(
+  raw: unknown,
+): Promise<SupplierOrderSendResult> {
+  try {
+    const principal = await caller();
+    const input = parse(sendSupplierOrderSchema, raw);
+    const sent = await sendSupplierOrder(principal, input, prisma, (message) =>
+      sendEmail(message),
+    );
+    expireProject(input.projectId);
+    return {
+      alreadySent: sent.replayed,
+      ok: true,
+      overview: await getProjectFinanceOverview(
+        principal,
+        { projectId: input.projectId },
+        prisma,
+      ),
+      to: sent.to,
+    };
+  } catch (error) {
+    const failure = domainActionFailure(error);
+    if (failure) return failure;
+    throw error;
+  }
 }

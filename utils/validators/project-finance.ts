@@ -184,7 +184,15 @@ export const approveInboxSchema = z.object({
     .max(60),
   projectId,
   raiseExtraAsChange: z.boolean(),
-  scheduleId: id,
+  scheduleId: id.nullable(),
+  withheld: z
+    .object({
+      amountCents: cents,
+      reason: text(500).min(1, "Say why part is not approved"),
+      taxCents: cents,
+    })
+    .nullable()
+    .optional(),
   version,
 });
 
@@ -315,3 +323,100 @@ export const settingsSchema = z.object({
   projectId,
   version,
 });
+
+// ---- withholding part of a bill ------------------------------------------------
+
+export const withholdBillSchema = z.object({
+  bill: z.object({ id, type: z.enum(["TRADIE_INVOICE", "COMMITMENT_BILL"]) }),
+  projectId,
+  withheld: z.object({
+    amountCents: cents,
+    reason: text(500).min(1, "Say why"),
+    taxCents: cents,
+  }),
+});
+
+// ---- supplier orders -------------------------------------------------------------
+
+export const saveSupplierOrderSchema = z.object({
+  deliveryAddress: text(300).nullable(),
+  deliveryDay: optionalDay,
+  description: text(300).min(1, "Say what the order is for"),
+  expectedPaymentDay: optionalDay,
+  lines: z
+    .array(
+      z.object({
+        description: text(300).min(1, "Every line needs a description"),
+        materialId: id.nullable(),
+        quantity: z.number().positive("Quantities are above 0").max(1e6),
+        unitCents: cents,
+      }),
+    )
+    .min(1, "An order needs at least one line")
+    .max(60),
+  notes: text(2000).nullable(),
+  orderId: id.nullable().optional(),
+  projectId,
+  supplierId: id,
+  supplierReference: text(120).nullable(),
+  taxCents: cents.nullable(),
+  version: version.nullable().optional(),
+});
+
+export const supplierOrderRefSchema = z.object({ orderId: id, projectId });
+
+export const placeSupplierOrderSchema = z.object({
+  orderId: id,
+  projectId,
+  version,
+});
+
+export const sendSupplierOrderSchema = placeSupplierOrderSchema.extend({
+  attemptKey: text(200).min(1),
+});
+
+export const cancelSupplierOrderSchema = placeSupplierOrderSchema.extend({
+  reason,
+});
+
+// ---- the supplier directory and company settings (Admin) -------------------------
+
+const supplierFields = {
+  abn: text(20).nullable(),
+  email: z.email("That email address is not valid").nullable(),
+  extraEmails: z.array(text(200)).max(20),
+  name: text(200).min(1, "Name the supplier"),
+  notes: text(2000).nullable(),
+  phone: text(40).nullable(),
+  terms: text(200).nullable(),
+};
+
+export const createSupplierSchema = z.object(supplierFields);
+
+export const updateSupplierSchema = z.object({
+  ...supplierFields,
+  supplierId: id,
+  version,
+});
+
+export const archiveSupplierSchema = z.object({
+  archived: z.boolean(),
+  supplierId: id,
+  version,
+});
+
+export const basSettingsSchema = z.object({
+  basis: z.enum(["CASH", "ACCRUAL"]),
+  cycle: z.enum(["QUARTERLY", "MONTHLY"]),
+  dueRule: z.enum(["ATO_STANDARD", "TAX_AGENT"]),
+  enabled: z.boolean(),
+  version,
+});
+
+export const overheadRateSchema = z.object({
+  fromMonth: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Choose a month"),
+  monthlyCents: cents,
+  source: text(300).min(1, "Say where the figure comes from"),
+});
+
+export const removeOverheadRateSchema = z.object({ rateId: id, reason });

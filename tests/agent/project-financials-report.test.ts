@@ -51,6 +51,8 @@ const commitment = (
   over: Partial<FinanceCommitment> = {},
 ): FinanceCommitment => ({
   activities: ["Frame"],
+  order: null,
+  supplierId: null,
   allocations: [],
   baseCents: 2_000_000,
   baseKnown: true,
@@ -133,6 +135,7 @@ function overview(
       unknownAmountCount: 0,
     },
     cash: {
+      withOverheads: null,
       events: [
         event({ actual: true, day: "2026-11-20", id: "paid", status: "PAID" }),
         event({ day: "2027-01-08", id: "later" }),
@@ -216,7 +219,10 @@ function overview(
       },
       lowest: { ex: null, inc: null },
       profit: {
+        afterOverheadsCents: null,
+        afterOverheadsPercent: null,
         costExCents: 2_000_000,
+        overheadCents: null,
         percent: 90,
         profitCents: 18_000_000,
         revenueExCents: 20_000_000,
@@ -230,6 +236,13 @@ function overview(
     },
     materials: [],
     milestones: [],
+    company: {
+      bas: null,
+      overheads: { configured: false, months: [], totalCents: 0 },
+    },
+    siteAddress: null,
+    supplierOrders: [],
+    suppliers: [],
     projectId: "p-1",
     projectName: "Ridge Street Build",
     settings: {

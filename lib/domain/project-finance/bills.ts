@@ -1,6 +1,8 @@
 import {
+  CommitmentBillStatus,
   CommitmentChangeCategory,
   CommitmentChangeStatus,
+  CommitmentKind,
   InvoiceStatus,
   Prisma,
 } from "@prisma/client";
@@ -10,6 +12,7 @@ import { authorizeProjectFinancials } from "../access/projects";
 import {
   DomainNotFoundError,
   DomainStaleVersionError,
+  DomainTransitionError,
   DomainValidationError,
 } from "../errors";
 import { attributionUserId, type DomainPrincipal } from "../principal";
@@ -33,10 +36,12 @@ import {
 } from "../tradies/invoices";
 import { bookingTrade } from "../tradies/request-rules";
 import { recordFinancialAudit } from "./audit";
-import { addCommitmentChange } from "./commitments";
+import { approvedExCents } from "./commitment-rules";
+import { addCommitmentChange, recordCommitmentBill } from "./commitments";
 import { parseTradeCommitmentKey, tradeKeyOf } from "./keys";
 import { inboxConfidence, type InboxFields } from "./overview";
 import {
+  commitmentRow,
   dayDate,
   decimal,
   requireCents,
@@ -44,8 +49,9 @@ import {
   requireTax,
 } from "./shared";
 
-// The bills inbox: a tradie's bill, read off an email (or mirrored from Xero)
-// and waiting for someone to look at it before it counts anywhere.
+// The bills inbox: a tradie's or a supplier's bill, read off an email (or, for
+// a tradie, mirrored from Xero) and waiting for someone to look at it before
+// it counts anywhere.
 //
 // Approving is one transaction (BILL-07): the bill is recorded on its booking
 // through `recordTradieInvoice` -- the same duplicate, GST and booking rules
@@ -77,17 +83,32 @@ export type ReviewedLine = {
   readonly kind: "CONTRACT" | "EXTRA";
 };
 
+/** The part of a bill not approved, and why (BILL-06). */
+export type WithheldPortion = {
+  /** Ex GST. */
+  readonly amountCents: number;
+  /** The GST the bill charges on that part. */
+  readonly taxCents: number;
+  readonly reason: string;
+};
+
 export type ApproveInboxBillInput = {
   readonly projectId: string;
   readonly inboxId: string;
   readonly version: number;
-  /** The trade package it is attached to, and the booking within it. */
+  /**
+   * What it is attached to: a tradie's trade package, or a supplier order or
+   * project cost for a supplier's bill.
+   */
   readonly commitmentKey: string;
-  readonly scheduleId: string;
+  /** The booking within the package. A tradie's bill only. */
+  readonly scheduleId: string | null;
   readonly fields: ReviewedBillFields;
   readonly lines: readonly ReviewedLine[];
-  /** Raise the extra lines as an approved change on the package. */
+  /** Raise the extra lines as an approved change on the commitment. */
   readonly raiseExtraAsChange: boolean;
+  /** Approve only part of it: the rest is withheld, with a reason. */
+  readonly withheld?: WithheldPortion | null;
   /** What the reviewer saw and chose to approve anyway. */
   readonly acknowledged: {
     readonly lowConfidence?: boolean;
@@ -98,10 +119,13 @@ export type ApproveInboxBillInput = {
 
 export type ApprovedInboxBill = {
   readonly projectId: string;
-  readonly invoiceId: string;
+  /** The TradieInvoice or CommitmentBill it became. */
+  readonly billId: string;
+  readonly billType: "TRADIE_INVOICE" | "COMMITMENT_BILL";
   readonly commitmentKey: string;
   readonly extraChangeId: string | null;
   readonly extraCents: number;
+  readonly withheldCents: number;
 };
 
 const dollars = (cents: number) =>
@@ -163,7 +187,9 @@ async function packageHeadroom(
     db.tradieSchedule.findMany({
       select: {
         durationDays: true,
-        invoices: { select: { status: true, subTotal: true } },
+        invoices: {
+          select: { status: true, subTotal: true, withheldAmount: true },
+        },
         quote: { select: { gstTreatment: true } },
         quotedPrice: true,
         requiresQuote: true,
@@ -208,9 +234,52 @@ async function packageHeadroom(
     }
     billedCents += schedule.invoices
       .filter((invoice) => isCountedInvoice(invoice.status))
-      .reduce((total, invoice) => total + toCents(invoice.subTotal), 0);
+      .reduce(
+        (total, invoice) =>
+          total
+          + approvedExCents({
+            subTotalCents: toCents(invoice.subTotal),
+            withheldCents: toCents(invoice.withheldAmount),
+          }),
+        0,
+      );
   }
   return { agreedCents, billedCents };
+}
+
+/** Agreed and billed on a supplier or project-cost commitment. */
+async function commitmentHeadroom(
+  commitmentId: string,
+  db: DomainDb,
+): Promise<{ agreedCents: number; billedCents: number }> {
+  const row = await db.projectCommitment.findUniqueOrThrow({
+    select: {
+      baseAmount: true,
+      bills: {
+        select: { subTotal: true, withheldAmount: true },
+        where: { status: CommitmentBillStatus.APPROVED },
+      },
+      changes: {
+        select: { amount: true },
+        where: { status: CommitmentChangeStatus.APPROVED },
+      },
+    },
+    where: { id: commitmentId },
+  });
+  return {
+    agreedCents:
+      (row.baseAmount === null ? 0 : toCents(row.baseAmount))
+      + row.changes.reduce((t, change) => t + toCents(change.amount), 0),
+    billedCents: row.bills.reduce(
+      (t, bill) =>
+        t
+        + approvedExCents({
+          subTotalCents: toCents(bill.subTotal),
+          withheldCents: toCents(bill.withheldAmount),
+        }),
+      0,
+    ),
+  };
 }
 
 function storedFields(entry: {
@@ -235,15 +304,60 @@ function storedFields(entry: {
 }
 
 /**
- * Approve an emailed bill: attach it to one package, put its unpaid amount on
- * its due date, and settle the inbox entry, as one durable operation.
+ * A withheld part, checked against the bill it is part of: positive, within
+ * the bill's own amount and GST, and with a reason.
+ */
+function checkWithheld(
+  withheld: WithheldPortion,
+  bill: { readonly subTotalCents: number; readonly taxCents: number },
+): WithheldPortion {
+  const amountCents = requireCents(withheld.amountCents, "withheldAmount");
+  const taxCents = requireCents(withheld.taxCents, "withheldTax", {
+    allowZero: true,
+  });
+  if (amountCents > bill.subTotalCents) {
+    throw new DomainValidationError(
+      "The withheld part is more than the bill.",
+      "withheldAmount",
+    );
+  }
+  if (amountCents === bill.subTotalCents) {
+    throw new DomainValidationError(
+      "That withholds the whole bill. Hold or reject it instead.",
+      "withheldAmount",
+    );
+  }
+  if (taxCents > bill.taxCents) {
+    throw new DomainValidationError(
+      "The GST withheld is more than the bill's GST.",
+      "withheldTax",
+    );
+  }
+  const reason = requireText(
+    withheld.reason,
+    "Say why part of the bill is not approved.",
+    "withheldReason",
+  ).slice(0, 500);
+  return { amountCents, reason, taxCents };
+}
+
+/**
+ * Approve an emailed bill: attach it to one commitment, put its approved
+ * unpaid amount on its due date, and settle the inbox entry, as one durable
+ * operation (BILL-07).
  *
- * Refused unless the reviewer has seen what could make it wrong: a low
- * confidence read they have not corrected, a bill that looks like one already
- * recorded, or one that takes the package past its agreed amount without the
- * extra being marked (acceptance: "cannot pass unnoticed through approval").
- * An exact duplicate -- the same tradie and invoice number -- is refused
- * outright by `recordTradieInvoice`.
+ * A tradie's bill is recorded on its booking through `recordTradieInvoice`
+ * (the same duplicate and GST rules as typing one in, and the row the Xero
+ * sync later adopts); a supplier's through `recordCommitmentBill` on the
+ * supplier order or cost it bills. Either way, refused unless the reviewer has
+ * seen what could make it wrong: a low confidence read they have not
+ * corrected, a bill that looks like one already recorded, or one that takes
+ * the commitment past its agreed amount without the extra being marked or
+ * withheld (acceptance: "cannot pass unnoticed through approval").
+ *
+ * Approving only part (BILL-06): the rest is withheld with a reason. It is
+ * not billed, not due and not paid; the bill keeps its own figures, and the
+ * withheld part stays visible until it is released.
  */
 export async function approveInboxBill(
   principal: DomainPrincipal,
@@ -271,6 +385,17 @@ export async function approveInboxBill(
       "lines",
     );
   }
+  const withheld = input.withheld
+    ? checkWithheld(input.withheld, { subTotalCents, taxCents })
+    : null;
+  const withheldCents = withheld?.amountCents ?? 0;
+  const raisedCents = input.raiseExtraAsChange ? extraCents : 0;
+  if (raisedCents + withheldCents > subTotalCents) {
+    throw new DomainValidationError(
+      "The extra raised as a change and the part withheld add up to more than the bill. An extra is either approved as a change or withheld, not both.",
+      "withheldAmount",
+    );
+  }
 
   return db.$transaction(async (tx) => {
     const entry = await undecidedInboxEntry(principal, input, tx);
@@ -281,15 +406,6 @@ export async function approveInboxBill(
         entry.version,
       );
     }
-    const { parsed, schedule } = await bookingInPackage(
-      {
-        commitmentKey: input.commitmentKey,
-        projectId: input.projectId,
-        scheduleId: input.scheduleId,
-        tradieId: entry.tradieId,
-      },
-      tx,
-    );
 
     const read = storedFields(entry);
     if (
@@ -303,64 +419,161 @@ export async function approveInboxBill(
       );
     }
 
-    const lookalike = await tx.tradieInvoice.findFirst({
-      select: { invoiceNumber: true },
-      where: {
-        issuedDate,
-        status: { notIn: [InvoiceStatus.VOIDED, InvoiceStatus.DELETED] },
-        subTotal: decimal(subTotalCents),
-        tradieId: entry.tradieId,
-      },
-    });
-    if (lookalike && !input.acknowledged.possibleDuplicate) {
-      throw new DomainValidationError(
-        `This bill has the same amount and date as ${lookalike.invoiceNumber ?? "a recorded invoice"} from this tradie. Confirm it is a different bill.`,
-        "acknowledged",
-      );
-    }
+    // ---- attach it: a tradie's booking, or a supplier's commitment --------
+    let recorded: {
+      readonly billId: string;
+      readonly type: "TRADIE_INVOICE" | "COMMITMENT_BILL";
+      readonly scheduleId: string | null;
+    };
+    let headroom: { agreedCents: number; billedCents: number };
+    let lookalike: { invoiceNumber: string | null } | null;
+    const document = { name: entry.documentName, url: entry.documentUrl };
 
-    const headroom = await packageHeadroom(
-      input.projectId,
-      input.commitmentKey,
-      parsed,
-      tx,
-    );
-    const counted = input.raiseExtraAsChange
-      ? subTotalCents - extraCents
-      : subTotalCents;
-    const left = headroom.agreedCents - headroom.billedCents;
-    if (counted > left && !input.acknowledged.overCommitment) {
-      throw new DomainValidationError(
-        `This bill takes the package ${dollars(counted - Math.max(0, left))} over its agreed amount. Mark the extra lines and raise them as a change, hold the bill, or confirm the overrun.`,
-        "acknowledged",
+    if (entry.tradieId) {
+      if (!input.scheduleId) {
+        throw new DomainValidationError(
+          "Choose the booking the bill is for.",
+          "scheduleId",
+        );
+      }
+      const { parsed, schedule } = await bookingInPackage(
+        {
+          commitmentKey: input.commitmentKey,
+          projectId: input.projectId,
+          scheduleId: input.scheduleId,
+          tradieId: entry.tradieId,
+        },
+        tx,
       );
-    }
-
-    const recorded = await recordTradieInvoice(
-      principal,
-      {
-        document: {
-          name: entry.documentName,
-          url: entry.documentUrl,
-        } satisfies TradieInvoiceDocument,
-        documentStoreId: ports.documentStoreId ?? null,
-        dueDate,
-        invoiceNumber,
-        issuedDate,
-        notes: input.fields.notes ?? null,
-        projectId: input.projectId,
+      lookalike = await tx.tradieInvoice.findFirst({
+        select: { invoiceNumber: true },
+        where: {
+          issuedDate,
+          status: { notIn: [InvoiceStatus.VOIDED, InvoiceStatus.DELETED] },
+          subTotal: decimal(subTotalCents),
+          tradieId: entry.tradieId,
+        },
+      });
+      headroom = await packageHeadroom(
+        input.projectId,
+        input.commitmentKey,
+        parsed,
+        tx,
+      );
+      checkLookalikeAndOverrun();
+      const invoice = await recordTradieInvoice(
+        principal,
+        {
+          document: document satisfies TradieInvoiceDocument,
+          documentStoreId: ports.documentStoreId ?? null,
+          dueDate,
+          invoiceNumber,
+          issuedDate,
+          notes: input.fields.notes ?? null,
+          projectId: input.projectId,
+          scheduleId: schedule.id,
+          subTotal: subTotalCents / 100,
+          totalTax: taxCents / 100,
+        },
+        tx,
+      );
+      recorded = {
+        billId: invoice.invoiceId,
         scheduleId: schedule.id,
-        subTotal: subTotalCents / 100,
-        totalTax: taxCents / 100,
-      },
-      tx,
-    );
+        type: "TRADIE_INVOICE",
+      };
+    } else {
+      const row = await commitmentRow(
+        principal,
+        { key: input.commitmentKey, projectId: input.projectId },
+        tx,
+        { create: true },
+      );
+      if (row.kind === CommitmentKind.TRADE) {
+        throw new DomainValidationError(
+          "A supplier's bill goes on a supplier order or a project cost, not a tradie's package.",
+          "commitment",
+        );
+      }
+      if (row.supplierId && row.supplierId !== entry.supplierId) {
+        throw new DomainValidationError(
+          "That order is with another supplier. A bill goes on the billing supplier's own order.",
+          "commitment",
+        );
+      }
+      lookalike = await tx.commitmentBill.findFirst({
+        select: { invoiceNumber: true },
+        where: {
+          commitment: { supplierId: entry.supplierId },
+          issuedDate,
+          projectId: input.projectId,
+          status: CommitmentBillStatus.APPROVED,
+          subTotal: decimal(subTotalCents),
+        },
+      });
+      headroom = await commitmentHeadroom(row.id, tx);
+      checkLookalikeAndOverrun();
+      const bill = await recordCommitmentBill(
+        principal,
+        {
+          document,
+          documentStoreId: ports.documentStoreId ?? null,
+          dueDay: input.fields.dueDay,
+          invoiceNumber,
+          issuedDay: input.fields.issuedDay,
+          key: input.commitmentKey,
+          notes: input.fields.notes ?? null,
+          projectId: input.projectId,
+          subTotalCents,
+          taxCents,
+        },
+        tx,
+      );
+      recorded = {
+        billId: bill.billId,
+        scheduleId: null,
+        type: "COMMITMENT_BILL",
+      };
+    }
+
+    function checkLookalikeAndOverrun() {
+      if (lookalike && !input.acknowledged.possibleDuplicate) {
+        throw new DomainValidationError(
+          `This bill has the same amount and date as ${lookalike.invoiceNumber ?? "a recorded bill"} from this sender. Confirm it is a different bill.`,
+          "acknowledged",
+        );
+      }
+      const counted = subTotalCents - raisedCents - withheldCents;
+      const left = headroom.agreedCents - headroom.billedCents;
+      if (counted > left && !input.acknowledged.overCommitment) {
+        throw new DomainValidationError(
+          `This bill takes the commitment ${dollars(counted - Math.max(0, left))} over its agreed amount. Mark the extra lines and raise them as a change, withhold the part not agreed, hold the bill, or confirm the overrun.`,
+          "acknowledged",
+        );
+      }
+    }
+
+    if (withheld) {
+      await setBillWithheld(
+        principal,
+        {
+          bill: { id: recorded.billId, type: recorded.type },
+          projectId: input.projectId,
+          withheld,
+        },
+        tx,
+      );
+    }
+
     await confirmEmailedTradieInvoice(
       principal,
       {
         inboxId: entry.id,
-        invoiceId: recorded.invoiceId,
         projectId: input.projectId,
+        recorded:
+          recorded.type === "TRADIE_INVOICE"
+            ? { invoiceId: recorded.billId }
+            : { commitmentBillId: recorded.billId },
         version: input.version,
       },
       tx,
@@ -368,15 +581,12 @@ export async function approveInboxBill(
 
     let extraChangeId: string | null = null;
     if (input.raiseExtraAsChange && extraCents > 0) {
-      const row = await tx.projectCommitment.findUnique({
-        select: { version: true },
-        where: {
-          projectId_sourceKey: {
-            projectId: input.projectId,
-            sourceKey: input.commitmentKey,
-          },
-        },
-      });
+      const row = await commitmentRow(
+        principal,
+        { key: input.commitmentKey, projectId: input.projectId },
+        tx,
+        { create: true },
+      );
       const extraTax = extraLines.every((line) => line.taxCents !== null)
         ? extraLines.reduce((t, line) => t + (line.taxCents ?? 0), 0)
         : 0;
@@ -394,7 +604,7 @@ export async function approveInboxBill(
             .map((line) => line.description || "unnamed line")
             .join("; ")}`.slice(0, 500),
           taxCents: extraTax,
-          version: row?.version ?? null,
+          version: row.version,
         },
         tx,
       );
@@ -406,16 +616,18 @@ export async function approveInboxBill(
       {
         action: "bill.approved",
         after: {
+          billId: recorded.billId,
+          billType: recorded.type,
           commitmentKey: input.commitmentKey,
           dueDate: input.fields.dueDay,
           extraCents,
-          invoiceId: recorded.invoiceId,
           invoiceNumber,
           issuedDate: input.fields.issuedDay,
           lines: input.lines,
-          scheduleId: schedule.id,
+          scheduleId: recorded.scheduleId,
           subTotalCents,
           taxCents,
+          withheld: withheld ?? undefined,
         },
         before: { read, status: entry.status },
         channel: "APP",
@@ -431,6 +643,7 @@ export async function approveInboxBill(
             input.acknowledged.overCommitment
               ? "Overrun of the agreed amount confirmed"
               : null,
+            withheld ? `Part withheld: ${withheld.reason}` : null,
           ]
             .filter(Boolean)
             .join("; ") || null,
@@ -441,13 +654,122 @@ export async function approveInboxBill(
     );
 
     return {
+      billId: recorded.billId,
+      billType: recorded.type,
       commitmentKey: input.commitmentKey,
       extraCents,
       extraChangeId,
-      invoiceId: recorded.invoiceId,
       projectId: input.projectId,
+      withheldCents,
     };
   });
+}
+
+/**
+ * Withhold part of a recorded bill, change how much, or release it (an
+ * amount of 0). The withheld part is not billed, not due and not paid
+ * (BILL-06); the bill's own figures stay as the sender invoiced them.
+ * Always with a reason, always audited. Refused below what has already been
+ * paid: money that went cannot be withheld.
+ */
+export async function setBillWithheld(
+  principal: DomainPrincipal,
+  input: {
+    readonly projectId: string;
+    readonly bill: {
+      readonly type: "TRADIE_INVOICE" | "COMMITMENT_BILL";
+      readonly id: string;
+    };
+    /** Amount 0 releases it; the reason says why. */
+    readonly withheld: WithheldPortion;
+  },
+  db: DomainDb,
+): Promise<{ readonly projectId: string }> {
+  await authorizeProjectFinancials(principal, input.projectId, db);
+  const select = {
+    amountPaid: true,
+    id: true,
+    projectId: true,
+    status: true,
+    subTotal: true,
+    total: true,
+    totalTax: true,
+    withheldAmount: true,
+    withheldReason: true,
+    withheldTax: true,
+  } as const;
+  const bill =
+    input.bill.type === "TRADIE_INVOICE"
+      ? await db.tradieInvoice.findUnique({
+          select,
+          where: { id: input.bill.id },
+        })
+      : await db.commitmentBill.findUnique({
+          select,
+          where: { id: input.bill.id },
+        });
+  if (!bill || bill.projectId !== input.projectId) {
+    throw new DomainNotFoundError("That bill is not on this project.");
+  }
+  const status: string = bill.status;
+  if (status === "VOIDED" || status === InvoiceStatus.DELETED) {
+    throw new DomainTransitionError("This bill was voided.");
+  }
+  const release = input.withheld.amountCents === 0;
+  const reason = requireText(
+    input.withheld.reason,
+    release
+      ? "Say why the withheld part is released."
+      : "Say why part of the bill is not approved.",
+    "withheldReason",
+  ).slice(0, 500);
+  const checked = release
+    ? { amountCents: 0, reason, taxCents: 0 }
+    : checkWithheld(
+        { ...input.withheld, reason },
+        {
+          subTotalCents: toCents(bill.subTotal),
+          taxCents: toCents(bill.totalTax),
+        },
+      );
+  const approvedInc =
+    toCents(bill.total) - checked.amountCents - checked.taxCents;
+  if (toCents(bill.amountPaid) > approvedInc) {
+    throw new DomainValidationError(
+      `More than the approved part has already been paid (${dollars(toCents(bill.amountPaid))} inc GST). Withhold less, or record the payment correctly first.`,
+      "withheldAmount",
+    );
+  }
+  const data = {
+    withheldAmount: decimal(checked.amountCents),
+    withheldAt: release ? null : new Date(),
+    withheldById: release ? null : attributionUserId(principal),
+    withheldReason: release ? null : reason,
+    withheldTax: decimal(checked.taxCents),
+  };
+  if (input.bill.type === "TRADIE_INVOICE") {
+    await db.tradieInvoice.update({ data, where: { id: bill.id } });
+  } else {
+    await db.commitmentBill.update({ data, where: { id: bill.id } });
+  }
+  await recordFinancialAudit(
+    principal,
+    {
+      action: release ? "bill.withheld-released" : "bill.withheld",
+      after: { amountCents: checked.amountCents, taxCents: checked.taxCents },
+      before: {
+        amountCents: toCents(bill.withheldAmount),
+        reason: bill.withheldReason,
+        taxCents: toCents(bill.withheldTax),
+      },
+      projectId: input.projectId,
+      reason,
+      recordId: bill.id,
+      recordType: input.bill.type,
+    },
+    db,
+  );
+  return { projectId: input.projectId };
 }
 
 /**

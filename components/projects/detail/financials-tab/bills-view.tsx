@@ -67,13 +67,15 @@ export function BillsView() {
         )}
       </div>
       <p className="text-xs text-muted-foreground">
-        Tradie bills arrive from the office mailboxes, read off their
-        attachment, and from Xero. Nothing here counts until it is approved;
-        approving puts its unpaid amount on its due date and replaces the
-        planned payment it covers. An email copy and a Xero copy of one bill are
-        matched by tradie and invoice number, so it is recorded once. Supplier
-        bills are recorded on their commitment for now. Nothing is ever sent to
-        the tradie from here.
+        Bills arrive from the office mailboxes, read off their attachment: from
+        tradies, and from suppliers listed under Admin, Suppliers. A
+        supplier&apos;s bill is placed by the order number it quotes. Tradie
+        bills also arrive from Xero, and an email copy and a Xero copy of one
+        bill are matched by tradie and invoice number, so it is recorded once.
+        Nothing here counts until it is approved; approving puts its approved
+        amount on its due date and replaces the planned payment it covers. Part
+        of a bill can be withheld with a reason. Nothing is ever sent to the
+        tradie or supplier from here.
       </p>
 
       {bills.inbox.map((item, index) => (
@@ -179,7 +181,7 @@ export function BillsView() {
         open={holding !== null}
         onOpenChange={(o) => !o && setHolding(null)}
         title={`Hold ${holding?.fields.invoiceNumber ?? "this bill"}`}
-        description="It stays out of every figure until approved or rejected. The tradie is not told."
+        description="It stays out of every figure until approved or rejected. Nobody outside the office is told."
         submitLabel="Hold bill"
         onSubmit={(reason) =>
           run(
@@ -198,7 +200,7 @@ export function BillsView() {
         open={rejecting !== null}
         onOpenChange={(o) => !o && setRejecting(null)}
         title={`Reject ${rejecting?.fields.invoiceNumber ?? "this bill"}`}
-        description="For a duplicate, a wrong bill, or one that is not this job's. The document and its history are kept, and nothing is sent to the tradie."
+        description="For a duplicate, a wrong bill, or one that is not this job's. The document and its history are kept, and nothing is sent to the sender."
         submitLabel="Reject bill"
         destructive
         onSubmit={(reason) =>
@@ -261,8 +263,15 @@ function InboxCard({
             id={`bill-${item.id}`}
             className="flex flex-wrap items-center gap-2 font-semibold"
           >
-            {item.tradieName}
-            <StatusPill tone="info">Tradie</StatusPill>
+            {item.fromName}
+            <StatusPill tone="info">
+              {item.sender === "SUPPLIER" ? "Supplier" : "Tradie"}
+            </StatusPill>
+            {item.order ? (
+              <span className="font-mono text-xs font-normal text-muted-foreground">
+                {item.order.reference}
+              </span>
+            ) : null}
             <StatusPill tone={item.status === "HELD" ? "warning" : "neutral"}>
               {item.status === "HELD" ? "Held" : "Waiting"}
             </StatusPill>
@@ -372,7 +381,11 @@ function InboxCard({
         )}
 
         <p>
-          <span className="text-muted-foreground">Suggested package: </span>
+          <span className="text-muted-foreground">
+            {item.sender === "SUPPLIER"
+              ? "Suggested order or cost: "
+              : "Suggested package: "}
+          </span>
           {suggested ? (
             <>
               <strong>{suggested.label}</strong>{" "}
@@ -393,8 +406,12 @@ function InboxCard({
           ) : (
             <StatusPill tone="danger">
               {item.candidateKeys.length
-                ? "Choose the package when approving"
-                : "No package for this tradie on this project"}
+                ? item.sender === "SUPPLIER"
+                  ? "Choose the order or cost when approving"
+                  : "Choose the package when approving"
+                : item.sender === "SUPPLIER"
+                  ? "No supplier order or cost on this project yet"
+                  : "No package for this tradie on this project"}
             </StatusPill>
           )}
         </p>

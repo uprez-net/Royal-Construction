@@ -58,6 +58,11 @@ import type { FinanceMaterial } from "@/lib/domain/project-finance/overview";
 import { cn } from "@/lib/utils";
 
 import { SelectField } from "./commitment-dialogs";
+import {
+  SupplierOrderDialog,
+  SupplierOrdersSection,
+  type OrderDraftSeed,
+} from "./supplier-orders";
 import { SupplyModePill } from "./commitments-view";
 import {
   MATERIAL_STATUS_LABELS,
@@ -114,6 +119,7 @@ export function MaterialsView() {
   const [correcting, setCorrecting] = useState<FinanceMaterial | null>(null);
   const [confirming, setConfirming] = useState<FinanceMaterial | null>(null);
   const [emailing, setEmailing] = useState<FinanceMaterial | null>(null);
+  const [ordering, setOrdering] = useState<OrderDraftSeed | null>(null);
   const [variation, setVariation] = useState<{
     milestoneId: string | null;
     description: string;
@@ -434,6 +440,16 @@ export function MaterialsView() {
                                   Confirm it is not in the trade price
                                 </DropdownMenuItem>
                               ) : null}
+                              {!m.commitmentKey
+                              && overview.suppliers.length > 0 ? (
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    setOrdering({ materialIds: [m.id] })
+                                  }
+                                >
+                                  Order from a supplier…
+                                </DropdownMenuItem>
+                              ) : null}
                             </DropdownMenuContent>
                           </DropdownMenu>
                           {variance ? (
@@ -476,6 +492,14 @@ export function MaterialsView() {
           </div>
         )}
       </TableCard>
+
+      <SupplierOrdersSection onNew={setOrdering} />
+      <SupplierOrderDialog
+        order={null}
+        seed={ordering}
+        open={ordering !== null}
+        onClose={() => setOrdering(null)}
+      />
 
       <MaterialDialog material={editing} onClose={() => setEditing(null)} />
       <AdvanceDialog material={advancing} onClose={() => setAdvancing(null)} />

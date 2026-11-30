@@ -1,6 +1,12 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Settings2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Settings2,
+  X,
+} from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 
 import { SectionCard } from "@/components/common/section-card";
@@ -60,12 +66,16 @@ const GROUP_LABELS: Record<CashGroup, string> = {
   MATERIALS: "Cash out · supplier orders (paid direct)",
   PROJECT: "Cash out · project costs",
   TRADE: "Cash out · trades",
+  OVERHEAD: "Cash out · company overheads (allocated)",
+  TAX: "GST to or from the ATO (BAS, allocated)",
 };
 const GROUP_ORDER: readonly CashGroup[] = [
   "CLIENT",
   "TRADE",
   "MATERIALS",
   "PROJECT",
+  "OVERHEAD",
+  "TAX",
 ];
 
 const CELL_TONE: Record<CashEvent["status"], string> = {
@@ -78,12 +88,24 @@ const CELL_TONE: Record<CashEvent["status"], string> = {
   PLANNED:
     "border border-dashed border-muted-foreground/60 text-muted-foreground",
   RECEIVED: "bg-success text-white",
+  ALLOCATED:
+    "border border-dotted border-muted-foreground/60 bg-muted text-muted-foreground",
 };
 
 type Selection = { readonly column: number; readonly rowKey: string | null };
 
 export function CashFlowView() {
-  const { overview, incGst, setIncGst } = useFinance();
+  const {
+    overview,
+    incGst,
+    setIncGst,
+    showOverheads,
+    setShowOverheads,
+    projectId,
+  } = useFinance();
+  const overheads = overview.company.overheads;
+  const bas = overview.company.bas;
+  const exportHref = `/api/projects/${encodeURIComponent(projectId)}/financials/export?gst=${incGst ? "inc" : "ex"}${showOverheads ? "&overheads=1" : ""}`;
   const [selection, setSelection] = useState<Selection | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const columnName = (index: number) => nameOfColumn(overview, index);
@@ -120,8 +142,9 @@ export function CashFlowView() {
         <div className="flex items-center gap-2">
           <Switch
             id="finance-overheads"
-            checked={false}
-            disabled
+            checked={showOverheads}
+            disabled={!overheads.configured}
+            onCheckedChange={setShowOverheads}
             aria-describedby="finance-overheads-hint"
           />
           <Label
@@ -134,7 +157,9 @@ export function CashFlowView() {
             id="finance-overheads-hint"
             className="text-xs text-muted-foreground"
           >
-            Not configured: Finance has not set an allocation method.
+            {overheads.configured
+              ? `Shared from the company's monthly overheads by contract value: ${formatDollars(overheads.totalCents)} over the build. An allocation, not a project payment.`
+              : "Not configured: set the company's monthly overheads under Admin, Company finance."}
           </span>
         </div>
         <Button
@@ -147,6 +172,12 @@ export function CashFlowView() {
           <Settings2 className="size-4" aria-hidden="true" />
           Forecast settings
         </Button>
+        <Button type="button" variant="outline" size="sm" asChild>
+          <a href={exportHref} download>
+            <Download className="size-4" aria-hidden="true" />
+            Export monthly (Excel)
+          </a>
+        </Button>
       </div>
       {incGst ? (
         <p className="text-xs text-muted-foreground">
@@ -155,8 +186,9 @@ export function CashFlowView() {
           {unknownTax
             ? ` ${unknownTax} amount${unknownTax === 1 ? " states" : "s state"} no tax and ${unknownTax === 1 ? "is" : "are"} shown without any. `
             : " "}
-          When GST and BAS are paid is not shown: that needs a confirmed
-          accounting source.
+          {bas
+            ? `GST reaches the ATO on each BAS due date (${bas.cycle === "MONTHLY" ? "monthly" : "quarterly"}, ${bas.basis === "CASH" ? "cash" : "accruals"} basis, ${bas.dueRule === "TAX_AGENT" ? "tax agent" : "ATO"} dates), shown as an allocation in its own row.`
+            : "When GST is paid to the ATO is not shown: Finance has not set the BAS rule under Admin, Company finance."}
         </p>
       ) : null}
 
@@ -406,10 +438,13 @@ function PeriodTable({
 }) {
   const { overview, incGst } = useFinance();
   const { grid } = overview.cash;
-  const groups = GROUP_ORDER.map((group) => ({
-    group,
-    rows: grid.rows.filter((row) => row.group === group),
-  })).filter((g) => g.rows.length > 0);
+  // The BAS row is pure GST: it has nothing to show ex GST.
+  const groups = GROUP_ORDER.filter((group) => incGst || group !== "TAX")
+    .map((group) => ({
+      group,
+      rows: grid.rows.filter((row) => row.group === group),
+    }))
+    .filter((g) => g.rows.length > 0);
   const value = (cell: { exCents: number; incCents: number }) =>
     incGst ? cell.incCents : cell.exCents;
   const span = grid.columns.length + 2;
@@ -981,6 +1016,7 @@ export function IntegrityChecks() {
 function Basis() {
   const { overview } = useFinance();
   const cash = overview.kpis.cashToday;
+  const overheads = overview.company.overheads;
   return (
     <SectionCard title="Basis of these figures">
       <ul className="list-disc space-y-1.5 pl-5 text-xs text-muted-foreground">
@@ -1008,6 +1044,15 @@ function Basis() {
           Forecast profit is contract revenue less each commitment&apos;s larger
           of agreed and billed, ex GST, before company overheads. It is not the
           running cash balance.
+        </li>
+        <li>
+          {overheads.configured
+            ? `Company overheads, when switched on, are the company's monthly figure shared each month across the projects under construction by contract value (start to estimated end date, as recorded on each project): ${formatDollars(overheads.totalCents)} for this one over its build. They never count in cash today.`
+            : "Company overheads are not included: no monthly figure is set under Admin, Company finance."}
+        </li>
+        <li>
+          A withheld part of a bill is not billed, due or paid, and is left out
+          of every figure until it is released.
         </li>
         <li>
           Build-sequence durations are calendar days; weekends and holidays are

@@ -19,6 +19,7 @@ import {
   correctEarnedValueAction,
   createCommitmentAction,
   recordBillPaymentAction,
+  setBillWithheldAction,
   setCommitmentAllocationsAction,
   updateCommitmentAction,
   updatePlannedPaymentAction,
@@ -889,6 +890,95 @@ export function PaymentDialog({
           label="Payment reference"
           value={reference}
           onChange={setReference}
+          className="sm:col-span-2"
+        />
+      </div>
+    </ActionDialog>
+  );
+}
+
+/**
+ * Withhold part of a recorded bill, or change how much (BILL-06). The part is
+ * not billed, due or paid; the bill keeps the sender's own figures.
+ */
+export function WithholdDialog({
+  bill,
+  onClose,
+}: {
+  bill: CommitmentBillInput | null;
+  onClose: () => void;
+}) {
+  const { run, projectId } = useFinance();
+  const [amount, setAmount] = useState("");
+  const [gst, setGst] = useState("");
+  const [reason, setReason] = useState("");
+  const [shown, setShown] = useState<string | null>(null);
+  if ((bill?.id ?? null) !== shown) {
+    setShown(bill?.id ?? null);
+    setAmount(bill && bill.withheldCents ? centsInput(bill.withheldCents) : "");
+    setGst(bill && bill.withheldCents ? centsInput(bill.withheldTaxCents) : "");
+    setReason(bill?.withheldReason ?? "");
+  }
+  const cents = parseCents(amount);
+  const taxCents = parseCents(gst);
+  const invoicedTax = bill ? bill.taxCents + bill.withheldTaxCents : 0;
+  const suggested =
+    bill && cents && bill.invoicedSubTotalCents
+      ? Math.round((invoicedTax * cents) / bill.invoicedSubTotalCents)
+      : null;
+  return (
+    <ActionDialog
+      open={bill !== null}
+      onOpenChange={(open) => !open && onClose()}
+      title={`Withhold part of ${bill?.invoiceNumber ?? "this bill"}`}
+      description={`Billed ${bill ? formatCents(bill.invoicedSubTotalCents) : ""} ex GST. The part withheld is not billed, due or paid until it is released, and nothing is sent to the sender.`}
+      submitLabel="Withhold"
+      disabled={
+        cents === null
+        || cents <= 0
+        || taxCents === null
+        || !reason.trim()
+        || (bill !== null && cents >= bill.invoicedSubTotalCents)
+      }
+      onSubmit={() =>
+        run(
+          () =>
+            setBillWithheldAction({
+              bill: { id: bill!.id, type: bill!.type },
+              projectId,
+              withheld: {
+                amountCents: cents!,
+                reason: reason.trim(),
+                taxCents: taxCents!,
+              },
+            }),
+          "Part of the bill withheld.",
+        )
+      }
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <MoneyField
+          label="Withheld, ex GST"
+          value={amount}
+          onChange={setAmount}
+          required
+        />
+        <MoneyField
+          label="GST on it"
+          value={gst}
+          onChange={setGst}
+          required
+          hint={
+            suggested !== null
+              ? `At the bill's own GST: ${formatCents(suggested)}`
+              : undefined
+          }
+        />
+        <TextField
+          label="Why it is not approved"
+          value={reason}
+          onChange={setReason}
+          required
           className="sm:col-span-2"
         />
       </div>

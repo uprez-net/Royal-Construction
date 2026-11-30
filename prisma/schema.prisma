@@ -559,6 +559,9 @@ enum OutboxEventStatus {
 /// every new worker has to define its payload, idempotency key, and recovery
 /// behaviour before it can enqueue work.
 enum OutboxEventKind {
+  /// One attempt at emailing a supplier order. Keyed per attempt, so a
+  /// replayed attempt is never a second order in the supplier's inbox.
+  SUPPLIER_ORDER_SEND
   TRADIE_SCHEDULE_REMINDER
   TRADIE_SCHEDULE_MANUAL_REMINDER
   EMAIL_CAMPAIGN_SEND
@@ -701,6 +704,7 @@ model Project {
   commitmentBills     CommitmentBill[]
   clientReceipts      ClientReceipt[]
   financialAudit      FinancialAuditEvent[]
+  supplierOrders      SupplierOrder[]
 
   @@index([name])
   @@index([customerId])
@@ -4785,6 +4789,15 @@ model TradieInvoice {
   /// because the cash forecast moves a bill from due to paid on this day.
   paidAt           DateTime?
   paymentReference String?
+  /// The part of the bill the office has not approved, ex GST, with the GST
+  /// the bill charges on it. Withheld money is not billed, not due and not
+  /// paid: the project counts subTotal less this. The tradie's own figures
+  /// (subTotal, total) stay as invoiced.
+  withheldAmount   Decimal   @default(0) @db.Decimal(12, 2)
+  withheldTax      Decimal   @default(0) @db.Decimal(12, 2)
+  withheldReason   String?
+  withheldAt       DateTime?
+  withheldById     String?
 
   issuedDate DateTime
   dueDate    DateTime?
@@ -4841,12 +4854,18 @@ enum TradieInvoiceInboxStatus {
 /// counts in what a job has been invoiced until it is confirmed, which records
 /// a TradieInvoice through the same command as typing one in.
 model TradieInvoiceInbox {
-  id         String                   @id @default(uuid())
-  projectId  String
-  tradieId   String
+  id              String                   @id @default(uuid())
+  projectId       String
+  /// Who sent it: a tradie, or a supplier in the directory. Exactly one is
+  /// set (a check constraint holds it), so one inbox, one set of hold, reject
+  /// and correct rules, serves both.
+  tradieId        String?
+  supplierId      String?
   /// The booking it was matched to, when one could be.
-  scheduleId String?
-  status     TradieInvoiceInboxStatus @default(PENDING)
+  scheduleId      String?
+  /// The supplier order it quotes, or the supplier's only open order here.
+  supplierOrderId String?
+  status          TradieInvoiceInboxStatus @default(PENDING)
 
   /// The email it came on, and which of its attachments this is. Unique
   /// together, so a redelivered notification queues it once.
@@ -4881,23 +4900,29 @@ model TradieInvoiceInbox {
   /// Stale-write guard for corrections and decisions.
   version       Int       @default(0)
 
-  /// The invoice it was recorded as, once confirmed.
-  invoiceId   String?   @unique
-  decidedById String?
-  decidedAt   DateTime?
+  /// The invoice it was recorded as, once confirmed: a tradie's bill.
+  invoiceId        String?   @unique
+  /// The bill it was recorded as, once confirmed: a supplier's bill.
+  commitmentBillId String?   @unique
+  decidedById      String?
+  decidedAt        DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  project   Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  tradie    Tradie          @relation(fields: [tradieId], references: [id], onDelete: Cascade)
-  schedule  TradieSchedule? @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
-  invoice   TradieInvoice?  @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
-  decidedBy User?           @relation("TradieInvoiceInboxDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  project        Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tradie         Tradie?         @relation(fields: [tradieId], references: [id], onDelete: Cascade)
+  supplier       Supplier?       @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  supplierOrder  SupplierOrder?  @relation(fields: [supplierOrderId], references: [id], onDelete: SetNull)
+  schedule       TradieSchedule? @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
+  invoice        TradieInvoice?  @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  commitmentBill CommitmentBill? @relation(fields: [commitmentBillId], references: [id], onDelete: SetNull)
+  decidedBy      User?           @relation("TradieInvoiceInboxDecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
 
   @@unique([graphMessageId, attachmentId])
   @@index([projectId, status])
   @@index([tradieId])
+  @@index([supplierId])
 }
 
 /// Where a project checklist is up to. Closing is the end: a closed checklist
@@ -5183,8 +5208,10 @@ enum CommitmentSource {
   BOOKINGS
   /// The confirmed HBCF claim papers on the project.
   HBCF
-  /// Typed by the office, until the in-app supplier order exists.
+  /// Typed by the office: a cost with no order, quote or paper behind it.
   MANUAL
+  /// A supplier order raised here (SupplierOrder): its amount when placed.
+  SUPPLIER_ORDER
 }
 
 enum CommitmentChangeStatus {
@@ -5270,7 +5297,9 @@ model ProjectCommitment {
   supplyMode           SupplyMode?
   tradieId             String?
   trade                String?
-  /// Who is paid, for a commitment that is not a tradie's.
+  /// Who is paid, for a commitment that is not a tradie's: a supplier in the
+  /// directory where there is one, its name and email copied at the time.
+  supplierId           String?
   supplierName         String?
   supplierEmail        String?
   description          String
@@ -5296,6 +5325,8 @@ model ProjectCommitment {
 
   project         Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
   tradie          Tradie?            @relation(fields: [tradieId], references: [id])
+  supplier        Supplier?          @relation(fields: [supplierId], references: [id])
+  supplierOrder   SupplierOrder?
   changes         CommitmentChange[]
   plannedPayments PlannedPayment[]
   bills           CommitmentBill[]
@@ -5304,6 +5335,7 @@ model ProjectCommitment {
   @@unique([projectId, sourceKey])
   @@index([projectId])
   @@index([tradieId])
+  @@index([supplierId])
 }
 
 /// A change to what a commitment is agreed at. Only APPROVED ones move it.
@@ -5378,6 +5410,12 @@ model CommitmentBill {
   paidAt           DateTime?
   paymentReference String?
   status           CommitmentBillStatus @default(APPROVED)
+  /// The part not approved, ex GST, and the GST on it: as on TradieInvoice.
+  withheldAmount   Decimal              @default(0) @db.Decimal(12, 2)
+  withheldTax      Decimal              @default(0) @db.Decimal(12, 2)
+  withheldReason   String?
+  withheldAt       DateTime?
+  withheldById     String?
   documentUrl      String?
   documentName     String?
   notes            String?              @db.Text
@@ -5386,8 +5424,9 @@ model CommitmentBill {
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
 
-  project    Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  commitment ProjectCommitment @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+  project    Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  commitment ProjectCommitment   @relation(fields: [commitmentId], references: [id], onDelete: Cascade)
+  inboxEntry TradieInvoiceInbox?
 
   @@index([commitmentId])
   @@index([projectId])
@@ -5419,7 +5458,9 @@ model ClientReceipt {
 /// managers; this is not, because it carries amounts.
 model FinancialAuditEvent {
   id         String   @id @default(uuid())
-  projectId  String
+  /// Null for a company-wide change: the supplier directory, the overhead
+  /// pool, BAS settings.
+  projectId  String?
   recordType String
   recordId   String
   action     String
@@ -5431,8 +5472,152 @@ model FinancialAuditEvent {
   reason     String?
   createdAt  DateTime @default(now())
 
-  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
   @@index([projectId, createdAt])
   @@index([recordType, recordId])
+}
+
+// ---------------------------------------------------------------------------
+// Suppliers and the orders placed with them (lib/domain/suppliers,
+// lib/domain/project-finance/supplier-orders.ts).
+// ---------------------------------------------------------------------------
+
+/// A business the office buys materials from directly: a merchant, a
+/// plumbing supplier, a timber yard. Tradies are not suppliers; they have
+/// their own directory.
+model Supplier {
+  id          String    @id @default(uuid())
+  name        String
+  abn         String?
+  /// Where orders are emailed.
+  email       String?
+  /// Other addresses its bills come from (accounts@, a rep), matched
+  /// case-insensitively, like the primary one.
+  extraEmails String[]  @default([])
+  phone       String?
+  /// Its usual payment terms, copied onto each order's commitment.
+  terms       String?
+  notes       String?   @db.Text
+  archivedAt  DateTime?
+  createdById String?
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  orders      SupplierOrder[]
+  commitments ProjectCommitment[]
+  billInbox   TradieInvoiceInbox[]
+
+  @@index([name])
+}
+
+enum SupplierOrderStatus {
+  /// Being put together; commits nothing.
+  DRAFT
+  /// Emailed to the supplier from here.
+  SENT
+  /// Placed some other way (the counter, the phone, the supplier's portal);
+  /// nothing was emailed.
+  PLACED
+  CANCELLED
+}
+
+/// An order for materials with one supplier on one project. A draft commits
+/// nothing; once sent or placed it becomes the SUPPLIER commitment that owns
+/// its cost (commitmentId), its lines are fixed, and a change in price is a
+/// CommitmentChange on that commitment.
+model SupplierOrder {
+  id                  String              @id @default(uuid())
+  projectId           String
+  supplierId          String
+  /// "RCPO-7K2Q9M": printed on the order, quoted back on the bill, and how
+  /// an emailed bill finds its project.
+  reference           String              @unique
+  status              SupplierOrderStatus @default(DRAFT)
+  description         String
+  /// [{ description, quantity, unitCents, materialId }], ex GST.
+  lines               Json
+  subTotal            Decimal             @db.Decimal(12, 2)
+  /// The GST the supplier's quote or price list states; null when unknown.
+  totalTax            Decimal?            @db.Decimal(12, 2)
+  deliveryDate        DateTime?
+  deliveryAddress     String?
+  /// When the whole amount is expected to be paid, if known.
+  expectedPaymentDate DateTime?
+  notes               String?             @db.Text
+  /// The supplier's own quote or order number.
+  supplierReference   String?
+  commitmentId        String?             @unique
+  sentTo              String?
+  sentAt              DateTime?
+  placedAt            DateTime?
+  placedById          String?
+  cancelledAt         DateTime?
+  cancelReason        String?
+  createdById         String?
+  version             Int                 @default(0)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  project    Project              @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  supplier   Supplier             @relation(fields: [supplierId], references: [id])
+  commitment ProjectCommitment?   @relation(fields: [commitmentId], references: [id], onDelete: SetNull)
+  billInbox  TradieInvoiceInbox[]
+
+  @@index([projectId])
+  @@index([supplierId])
+}
+
+// ---------------------------------------------------------------------------
+// Company-level finance configuration: the overhead pool and BAS timing
+// (lib/domain/project-finance/company-finance.ts). Both are allocations of
+// company figures onto projects, never a project's own transactions.
+// ---------------------------------------------------------------------------
+
+enum BasCycle {
+  QUARTERLY
+  MONTHLY
+}
+
+enum BasAccountingBasis {
+  /// GST falls in the period money is received or paid.
+  CASH
+  /// GST falls in the period a claim or bill is issued.
+  ACCRUAL
+}
+
+enum BasDueRule {
+  /// The ATO's own lodgement dates.
+  ATO_STANDARD
+  /// The later dates a registered tax agent's lodgement program allows.
+  TAX_AGENT
+}
+
+/// The one row ("company") holding company-wide finance settings. Absent
+/// until someone saves; every value is then its default, BAS off.
+model CompanyFinanceSettings {
+  id          String             @id @default("company")
+  basEnabled  Boolean            @default(false)
+  basCycle    BasCycle           @default(QUARTERLY)
+  basBasis    BasAccountingBasis @default(CASH)
+  basDueRule  BasDueRule         @default(ATO_STANDARD)
+  updatedById String?
+  version     Int                @default(0)
+  updatedAt   DateTime           @updatedAt
+}
+
+/// The company's overheads for one month, from `effectiveFrom` (the first of
+/// a month) until the next row. Shared each month across the projects under
+/// construction in proportion to their contract values.
+model CompanyOverheadRate {
+  id            String   @id @default(uuid())
+  effectiveFrom DateTime @unique
+  /// Ex GST, for one month.
+  monthlyAmount Decimal  @db.Decimal(12, 2)
+  /// Where the figure comes from: "FY26 accounts: rent, vehicles, office wages".
+  source        String
+  createdById   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }

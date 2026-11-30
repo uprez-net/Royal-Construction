@@ -15,7 +15,8 @@ import type { DayKey } from "./calendar";
 // answer. Every amount is whole cents, ex GST, unless it says otherwise.
 //
 //   agreed      = base + approved changes
-//   billed      = counted bills attached to it
+//   billed      = the approved part of counted bills attached to it: a bill
+//                 less what the office withheld from it (BILL-06)
 //   paid        = what those bills record as paid
 //   left to bill = agreed - billed (negative is over-billed, and stays visible)
 //   earned      = work done or goods delivered, never inferred from a bill
@@ -37,9 +38,19 @@ export type CommitmentBillInput = {
   readonly dueDay: DayKey | null;
   /** ISO: when it was recorded here, for consuming the plan. */
   readonly recordedAt: string;
+  /**
+   * The approved part: what the bill charges less what is withheld from it.
+   * Every figure and cash event counts these, never the invoiced amounts.
+   */
   readonly subTotalCents: Cents;
   readonly taxCents: Cents;
   readonly totalCents: Cents;
+  /** As the sender invoiced it, ex GST. */
+  readonly invoicedSubTotalCents: Cents;
+  /** The part not approved, ex GST and its GST, and why. */
+  readonly withheldCents: Cents;
+  readonly withheldTaxCents: Cents;
+  readonly withheldReason: string | null;
   /** Inc GST, as paid. */
   readonly paidCents: Cents;
   readonly paidDay: DayKey | null;
@@ -156,7 +167,8 @@ export type CommitmentFlagCode =
   | "PRICE_MISSING"
   | "GST_ASSUMED"
   | "SUPPLY_MODE_NOT_SET"
-  | "AMOUNT_MISSING";
+  | "AMOUNT_MISSING"
+  | "WITHHELD";
 
 export type CommitmentFlag = {
   readonly code: CommitmentFlagCode;
@@ -196,6 +208,14 @@ const sum = <T>(items: readonly T[], value: (item: T) => number) =>
 export function proportion(amount: Cents, part: Cents, whole: Cents): Cents {
   if (whole === 0) return 0;
   return Math.round((amount * part) / whole);
+}
+
+/** The approved part of a bill, ex GST: what it charges less what is withheld. */
+export function approvedExCents(bill: {
+  readonly subTotalCents: Cents;
+  readonly withheldCents: Cents;
+}): Cents {
+  return bill.subTotalCents - bill.withheldCents;
 }
 
 /** The ex GST share of an inc GST payment against a bill. */
@@ -438,6 +458,15 @@ export function commitmentFigures(input: CommitmentInput): CommitmentFigures {
       code: "AMOUNT_MISSING",
       label: "Amount not entered",
       tone: "danger",
+    });
+  }
+  const withheldCents = sum(input.bills, (b) => b.withheldCents);
+  if (withheldCents > 0) {
+    flags.push({
+      cents: withheldCents,
+      code: "WITHHELD",
+      label: `${dollars(withheldCents)} of a bill withheld`,
+      tone: "warning",
     });
   }
   if (input.kind === "TRADE" && input.supplyMode === null) {

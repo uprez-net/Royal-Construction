@@ -148,6 +148,22 @@ export function canSeeProjectFinancials(principal: DomainPrincipal): boolean {
 }
 
 /**
+ * Company-wide money: the supplier directory, the overhead pool and the BAS
+ * settings. The same people as a project's money, because each of them moves
+ * a project's figures: a supplier's terms land on its orders, the pool is
+ * shared across every job's cash forecast.
+ */
+export function assertCanManageCompanyFinance(
+  principal: DomainPrincipal,
+): void {
+  if (!canSeeProjectFinancials(principal)) {
+    throw new DomainAuthorizationError(
+      "Suppliers and company finance settings are only available to the office.",
+    );
+  }
+}
+
+/**
  * Recording HBCF on a project — uploading a certificate or claim document and
  * reading its number and amount — is the office's, under the same rule as
  * seeing the money: the claim amounts are what the HBCF pool is counted from.
