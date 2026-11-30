@@ -13,7 +13,6 @@ import {
   DomainValidationError,
 } from "@/lib/domain/errors";
 import { systemPrincipal } from "@/lib/domain/principal";
-import { getProjectFinancials } from "@/lib/domain/projects/financials";
 import {
   allocateTradieInvoice,
   recordTradieInvoice,
@@ -571,44 +570,5 @@ describe("syncTradieBillFromExternal", () => {
       const result = await syncTradieBillFromExternal(XERO, BILL, recorder.db);
       assert.deepEqual(result, expected);
     });
-  });
-});
-
-describe("getProjectFinancials", () => {
-  test("is admin only", async () => {
-    const recorder = recordingDb();
-    await assert.rejects(
-      getProjectFinancials(
-        siteManagerPrincipal(),
-        { projectId: PROJECT.id },
-        recorder.db,
-      ),
-      DomainAuthorizationError,
-    );
-    assert.deepEqual(recorder.calls, []);
-  });
-
-  test("stored payment stages that don't parse leave the stage prices out, not the tab", async () => {
-    const recorder = recordingDb({
-      "milestone.findMany": [],
-      "project.findUnique": PROJECT,
-      "project.findUniqueOrThrow": {
-        // Not an array: once enough to throw while the tab loaded.
-        requirements: {
-          commercialsAndClaims: { paymentStages: { length: 2 } },
-        },
-        totalBudget: "500000",
-      },
-      "tradieInvoice.findMany": [],
-      "tradieInvoiceInbox.findMany": [],
-      "tradieSchedule.findMany": [],
-      "variation.findMany": [],
-    });
-    const financials = await getProjectFinancials(
-      adminPrincipal(),
-      { projectId: PROJECT.id },
-      recorder.db,
-    );
-    assert.equal(financials.projectId, PROJECT.id);
   });
 });

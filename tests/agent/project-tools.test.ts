@@ -116,7 +116,7 @@ test("site manager reassignment takes an id from the lookup and goes through the
   assert.match(tool, /approval: ownerOnlyApproval\(\)/);
 });
 
-test("the profit-and-loss tool reads the Financials tab's report, not a copy of it", async () => {
+test("the financials tool reads the Financials section's overview, not a copy of it", async () => {
   assert.equal(
     getProjectFinancialsInputSchema.safeParse({ projectId }).success,
     true,
@@ -126,9 +126,10 @@ test("the profit-and-loss tool reads the Financials tab's report, not a copy of 
     false,
   );
   const source = await readFile("agent/lib/project-operations.ts", "utf8");
-  // One margin, shared with the screen: the agent formats it and decides
-  // nothing, so the office is never told two different figures.
-  assert.match(source, /getProjectFinancials\(/);
+  // One set of figures, shared with the screen: the agent formats them and
+  // decides nothing, so the office is never told two different numbers.
+  assert.match(source, /getProjectFinanceOverview\(/);
+  assert.doesNotMatch(source, /getProjectFinancials\(/);
   assert.doesNotMatch(source, /prisma\.tradieInvoice|agentDb\.tradieInvoice/);
   const tool = await readFile(
     "agent/subagents/project-operations/tools/get_project_financials.ts",
@@ -137,7 +138,7 @@ test("the profit-and-loss tool reads the Financials tab's report, not a copy of 
   assert.match(tool, /getAuthorizedProjectFinancials/);
 });
 
-test("repricing an activity is the Financials tab's command, behind owner approval", async () => {
+test("repricing an activity is the domain command, behind owner approval", async () => {
   const milestoneId = "123e4567-e89b-42d3-a456-426614174001";
   assert.equal(
     setActivityPriceInputSchema.safeParse({
@@ -156,12 +157,12 @@ test("repricing an activity is the Financials tab's command, behind owner approv
   }
 
   const source = await readFile("agent/lib/project-operations.ts", "utf8");
-  // One rule, shared with the inline edit: no budget written from here.
+  // One rule: no budget written from here.
   assert.match(source, /setMilestonePrice\(/);
   assert.doesNotMatch(source, /milestone\.update(Many)?\(\{[^}]*budget/);
-  // The read tool hands back what the write tool needs.
-  assert.match(source, /milestoneId: activity\.id/);
-  assert.match(source, /price: activity\.priceCents \/ 100/);
+  // The read tool hands back what the write tool needs: get_project's
+  // milestone id and budget.
+  assert.match(source, /budget: milestone\.budget/);
 
   const tool = await readFile(
     "agent/subagents/project-operations/tools/set_activity_price.ts",

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "vitest";
@@ -14,12 +14,15 @@ import { REPO_ROOT } from "../support/repo-root";
 // and hides itself there. This pins it, because the failure shows only with an
 // open menu and no rows, which no one looks at in review.
 
-const files = execSync("git ls-files 'components/**/*.tsx' 'app/**/*.tsx'", {
-  cwd: REPO_ROOT,
-  encoding: "utf8",
-})
+// The pathspecs go to git as arguments, not through a shell: cmd.exe keeps
+// single quotes literally, so the quoted globs matched nothing on Windows.
+const files = execFileSync(
+  "git",
+  ["ls-files", "--", "components/**/*.tsx", "app/**/*.tsx"],
+  { cwd: REPO_ROOT, encoding: "utf8" },
+)
   .trim()
-  .split("\n")
+  .split(/\r?\n/)
   .filter((file) => file !== "components/ui/command.tsx");
 
 test("no CommandEmpty is rendered inside a CommandList", () => {

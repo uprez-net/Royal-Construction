@@ -31,6 +31,8 @@ export type AdminHubTool =
   | "team"
   | "build-sequence"
   | "trade-types"
+  | "suppliers"
+  | "company-finance"
   | "offer-content"
   | "xero"
   | "whatsapp"
@@ -101,6 +103,29 @@ function tradeTypesStatus(): Promise<AdminHubStatus | null> {
   return statusOf("trade-types", async () => {
     const trades = await getTradeTypes();
     return { label: plural(trades.length, "type", "types"), tone: null };
+  });
+}
+
+function suppliersStatus(): Promise<AdminHubStatus | null> {
+  return statusOf("suppliers", async () => {
+    const count = await prisma.supplier.count({ where: { archivedAt: null } });
+    return { label: plural(count, "supplier", "suppliers"), tone: null };
+  });
+}
+
+function companyFinanceStatus(): Promise<AdminHubStatus | null> {
+  return statusOf("company-finance", async () => {
+    const [rates, settings] = await Promise.all([
+      prisma.companyOverheadRate.count(),
+      prisma.companyFinanceSettings.findUnique({ where: { id: "company" } }),
+    ]);
+    const parts = [
+      rates > 0 ? "Overheads set" : null,
+      settings?.basEnabled ? "BAS on" : null,
+    ].filter(Boolean);
+    return parts.length
+      ? { label: parts.join(" · "), tone: "success" }
+      : { label: "Not set", tone: "neutral" };
   });
 }
 
@@ -193,6 +218,8 @@ export async function getAdminHubStatuses(): Promise<AdminHubStatuses> {
     team,
     buildSequence,
     tradeTypes,
+    suppliers,
+    companyFinance,
     xero,
     whatsapp,
     whatsappBridge,
@@ -203,6 +230,8 @@ export async function getAdminHubStatuses(): Promise<AdminHubStatuses> {
     teamStatus(),
     buildSequenceStatus(),
     tradeTypesStatus(),
+    suppliersStatus(),
+    companyFinanceStatus(),
     xeroStatus(),
     whatsappStatus(),
     whatsappBridgeStatus(),
@@ -214,6 +243,8 @@ export async function getAdminHubStatuses(): Promise<AdminHubStatuses> {
     team,
     "build-sequence": buildSequence,
     "trade-types": tradeTypes,
+    suppliers,
+    "company-finance": companyFinance,
     "offer-content": null,
     xero,
     whatsapp,

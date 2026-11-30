@@ -7,7 +7,7 @@ import { forModel } from "@/agent/lib/model-output";
 
 export default defineTool({
   description:
-    "Change one activity's quoted price on a project's profit and loss, using the milestoneId and current price (as expectedPrice) from get_project_financials. Dollars ex GST, before variations. A parent's price moves with its sub-activities; the stage price stays fixed to the contract. Administrators only; require owner approval.",
+    "Change one activity's quoted price (the milestone budget a variation on it is priced against), using the milestone id and its current budget (as expectedPrice) from get_project. Dollars ex GST, before variations. A parent's price moves with its sub-activities; the stage price stays fixed to the contract. Administrators only; require owner approval.",
   inputSchema: setActivityPriceInputSchema,
   outputSchema: agentResultEnvelopeSchema,
   toModelOutput: forModel,

@@ -1,4 +1,9 @@
-import { MilestoneStatus, Prisma } from "@prisma/client";
+import {
+  MilestoneStatus,
+  Prisma,
+  type AllowanceType,
+  type TaxBasis,
+} from "@prisma/client";
 
 import type { SafeMaterial } from "@/types/project";
 
@@ -34,6 +39,13 @@ export type AddMaterialInput = {
   readonly quantity: number;
   readonly unitCost: number;
   readonly totalCost: number;
+  /** The Financials materials register's fields; each checked by its caller. */
+  readonly milestoneId?: string | null;
+  readonly commitmentId?: string | null;
+  readonly expectedDeliveryDate?: Date | null;
+  readonly allowanceType?: AllowanceType | null;
+  readonly allowanceAmount?: number | null;
+  readonly allowanceTaxBasis?: TaxBasis | null;
 };
 
 /** Record a material against a project. */
@@ -78,6 +90,15 @@ export async function addMaterialToProject(
       quantity: input.quantity,
       unitCost: new Prisma.Decimal(input.unitCost),
       totalCost: new Prisma.Decimal(input.totalCost),
+      milestoneId: input.milestoneId ?? null,
+      commitmentId: input.commitmentId ?? null,
+      expectedDeliveryDate: input.expectedDeliveryDate ?? null,
+      allowanceType: input.allowanceType ?? null,
+      allowanceAmount:
+        input.allowanceAmount === null || input.allowanceAmount === undefined
+          ? null
+          : new Prisma.Decimal(input.allowanceAmount),
+      allowanceTaxBasis: input.allowanceTaxBasis ?? null,
     },
   });
 
@@ -85,6 +106,7 @@ export async function addMaterialToProject(
     ...material,
     unitCost: material.unitCost.toString(),
     totalCost: material.totalCost.toString(),
+    allowanceAmount: material.allowanceAmount?.toString() ?? null,
   };
 }
 

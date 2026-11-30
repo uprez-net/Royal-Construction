@@ -13,11 +13,12 @@ import {
 } from "../principal";
 import { toCents, type Cents } from "../tradies/billing-rules";
 
-// An activity's quoted price: the share of its stage's contract price the
-// Financials tab sets it against. Stored as `Milestone.budget`, ex GST, and
-// for a parent it already includes its sub-activities — the handoff rolled
-// each child's budget into its parent's (`createMilestonesFromTemplate`), and
-// the report reads a parent's own share as what is left after its children.
+// An activity's quoted price: its share of the stage's contract price, and
+// what a variation raised on it is priced against (`variation-raise.ts`).
+// Stored as `Milestone.budget`, ex GST, and for a parent it already includes
+// its sub-activities — the handoff rolled each child's budget into its
+// parent's (`createMilestonesFromTemplate`), so a parent's own share is what
+// is left after its children.
 
 /** `Decimal(12, 2)`: the largest amount the column holds, in cents. */
 const MAX_PRICE_CENTS = 999_999_999_999;
@@ -51,17 +52,15 @@ export type SetMilestonePriceOutcome = {
 /**
  * Set an activity's quoted price.
  *
- * Admin only, like the Financials tab it is edited from: the price sits beside
- * what each tradie is paid, which is the margin.
+ * Admin only: the price is the office's figure, and beside what each tradie
+ * is paid it is the margin.
  *
  * Its parents move by the same amount, so each keeps its own share and a
  * parent's price still includes its children. A parent cannot be priced below
- * what its sub-activities already add up to: its own share would be negative,
- * which the report would clamp to zero and so show a total the operator did
- * not enter.
+ * what its sub-activities already add up to: its own share would be negative.
  *
  * The stage price does not move. It is pegged to the contract's claim for the
- * stage, and the report shows what the activities leave unallocated instead.
+ * stage.
  *
  * Saving the same figure twice — a double-click, a retry after a timeout — is
  * answered as unchanged rather than applied again. A price that moved since

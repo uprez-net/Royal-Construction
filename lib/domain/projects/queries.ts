@@ -689,6 +689,7 @@ export async function getProjectDetail(
       ...material,
       unitCost: material.unitCost.toString(),
       totalCost: material.totalCost.toString(),
+      allowanceAmount: material.allowanceAmount?.toString() ?? null,
     })),
     lotSize: project.lotSize?.toString() ?? undefined,
     totalBudget: project.totalBudget.toString(),
