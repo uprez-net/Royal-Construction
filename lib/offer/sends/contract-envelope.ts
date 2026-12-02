@@ -3,8 +3,6 @@ import {
   offerAreaBasisFromJob,
 } from "@/lib/offer/workspace-area";
 import { EnvelopeDocType, OfferStatus } from "@prisma/client";
-// import { generatePDF } from "@/lib/pdf/generate-pdf";
-// import { buildContractSignatureAnnexureHtml } from "@/lib/offer/contract-annexure-html";
 import {
   collectOfferSigners,
   collectOwnerIssues,
@@ -15,6 +13,8 @@ import { getDocusignConfig } from "@/lib/docusign/config";
 import { createDocusignContext } from "@/lib/docusign/client";
 import { resolveOfferCustomerEmail } from "@/lib/offer/offer-customer-email";
 import {
+  contractBuilderRoutingOrder,
+  contractOwnerRoutingOrder,
   createContractEnvelope,
   type ContractTabValue,
 } from "@/lib/docusign/contract-envelope";
@@ -67,8 +67,8 @@ const contractEnvelopePort: EnvelopeSendPort<
 // lib/docusign/contract-template-spec.md). Values derived from the signed
 // Tender's frozen snapshot are locked, as are the estimator's BC4 particulars
 // captured during CONTRACT_DRAFT (issue #98). The contract routes to the
-// customer first (Owner routingOrder 1, Builder counter-signs at 2). Advances
-// the offer to CONTRACT_SENT.
+// customer first: the primary Owner signs at 1, any co-owners at 2, and the
+// Builder counter-signs last. Advances the offer to CONTRACT_SENT.
 export async function sendContractEnvelope(
   user: User,
   input: {
@@ -176,10 +176,8 @@ export async function sendContractEnvelope(
   // and the primary owner's Current Location + contact fill the single owner
   // address/contact lines (see below). The primary SIGNER — the primary owner
   // if an individual, else its first director — is the DocuSign Owner recipient.
-  // NOTE: true N stacked owner/director signers (send-to-all, #103/#120) require
-  // the BC4 template rework (bounded-max roles + stacked owner-area tabs). Until
-  // then the primary signer signs on the owners' behalf; every owner is still
-  // named on the contract and recorded on the signature audit.
+  // Every other signer (owners 2-4 / directors) is their own `Owner{k}`
+  // recipient on the BC4 template and signs their own lines (ADR 0003).
   const ownerParties = job.owners ?? [];
   const contractSigners = collectOfferSigners(ownerParties);
   const primarySigner = contractSigners[0]?.signatory;
@@ -194,7 +192,7 @@ export async function sendContractEnvelope(
 
   // Ordered customer-side signers for the envelope — each individual owner + each
   // company director (collectOfferSigners order). The primary carries the data
-  // tabs; the rest sign the appended schedule (ADR 0003).
+  // tabs; the rest are the template's Owner2..Owner4 roles (ADR 0003).
   const isValidEmail = (value: string): boolean =>
     /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value.trim());
   // Every co-owner / director MUST have their own valid email — a fallback to
@@ -232,8 +230,7 @@ export async function sendContractEnvelope(
       entityAbn: null,
     });
   }
-  // Cap total signatories: the primary signs the BC4 form; the rest sign the
-  // generated Owner Signature Schedule (annexure), a single page of blocks.
+  // Cap total signatories at the template's owner slots (Owner + Owner2..Owner4).
   // Refuse rather than silently drop a signatory (ADR 0003). Runs before the send
   // is claimed, so no status rollback is needed.
   // Shared with the offer-send owner gate (collectOwnerIssues) so the offer can't
@@ -244,33 +241,6 @@ export async function sendContractEnvelope(
       error: `This contract has ${ownerSigners.length} signatories; up to ${MAX_OWNER_SIGNERS} are supported. Reduce the owner/director signatories or arrange a separate signing.`,
     };
   }
-
-  // The primary owner signs the BC4 form's owner line; every additional owner /
-  // director signs the appended Owner Signature Schedule (the single BC4 owner
-  // area only fits ~2 signatures before the Builder block — ADR 0003). Generate
-  // it before the send is claimed so a failure needs no status rollback.
-  // const annexurePdfBase64: string | null = null;
-  // if (ownerSigners.length > 1) {
-  //   try {
-  //     annexurePdfBase64 = await generatePDF({
-  //       html: buildContractSignatureAnnexureHtml({
-  //         reference,
-  //         siteAddress: job.siteAddress,
-  //         ownerNamesLine: ownerNames,
-  //         signers: ownerSigners.slice(1).map((signer) => ({
-  //           name: signer.name,
-  //           capacity: signer.capacity,
-  //           entityName: signer.entityName,
-  //         })),
-  //       }),
-  //     });
-  //   } catch (error) {
-  //     return {
-  //       ok: false,
-  //       error: `Failed to generate the owner signature schedule: ${(error as Error).message}`,
-  //     };
-  //   }
-  // }
 
   // ── Tab values (labels defined by scripts/docusign/create-bc4-template.ts;
   // unlocked particulars live in the template and are completed by the
@@ -337,36 +307,47 @@ export async function sendContractEnvelope(
     ownerContactTabs.push(locked("ownerMobile", ownerMobileValue));
 
   // Owners 2–4 (issue #142): page ii's "ADDITIONAL OWNERS" table carries one
-  // row per extra owner with NAME / ADDRESS / TELEPHONE / MOBILE. Each value is
-  // a locked tab on the Owner role (the primary signer), matching the Owner 1
+  // row per extra owner PARTY with NAME / ADDRESS / TELEPHONE / MOBILE. Each value
+  // is a locked tab on the Owner role (the primary signer), matching the Owner 1
   // pattern above. A blank field is left UNSET — the template's locked-empty
   // tab stays read-only without sending an empty string that would visually
-  // clutter the table. Owners never exceed 4 in practice, so indexes 1–3 are
-  // handled explicitly/safely rather than via generic N-owner scaffolding.
+  // clutter the table.
+  //
+  // The page v Acknowledgement print name + capacity in slot k sit beside the
+  // `Owner{k}` signature, so they name SIGNER k, not owner party k: a company
+  // with two directors is one party but two signers, and the name printed by a
+  // signature must be the person who signs there. Same capacity wording as the
+  // primary's line.
   const additionalOwnerTabs: ContractTabValue[] = [];
   const additionalOwnerIndexes = [1, 2, 3] as const;
   for (const i of additionalOwnerIndexes) {
-    const owner = ownerParties[i];
-    const ownerSignatory = contractSigners[i]?.signatory;
-    if (!owner) break;
-    const name = owner.displayName.trim();
-    const address = owner.currentLocation.trim();
-    const phone = (owner.signatories[0]?.phone ?? "").trim();
-    const mobile = (owner.signatories[0]?.mobile ?? "").trim();
-    const capacity = ownerSignatory?.capacity ?? null;
     const tabSuffix = i + 1; // owner2 / owner3 / owner4
-    if (name) {
-      additionalOwnerTabs.push(locked(`owner${tabSuffix}PrintName`, name));
-      additionalOwnerTabs.push(locked(`owner${tabSuffix}Name`, name));
+    const owner = ownerParties[i];
+    if (owner) {
+      const name = owner.displayName.trim();
+      const address = owner.currentLocation.trim();
+      const phone = (owner.signatories[0]?.phone ?? "").trim();
+      const mobile = (owner.signatories[0]?.mobile ?? "").trim();
+      if (name) additionalOwnerTabs.push(locked(`owner${tabSuffix}Name`, name));
+      if (address)
+        additionalOwnerTabs.push(locked(`owner${tabSuffix}Address`, address));
+      if (phone)
+        additionalOwnerTabs.push(locked(`owner${tabSuffix}Phone`, phone));
+      if (mobile)
+        additionalOwnerTabs.push(locked(`owner${tabSuffix}Mobile`, mobile));
     }
-    if (address)
-      additionalOwnerTabs.push(locked(`owner${tabSuffix}Address`, address));
-    if (phone)
-      additionalOwnerTabs.push(locked(`owner${tabSuffix}Phone`, phone));
-    if (mobile)
-      additionalOwnerTabs.push(locked(`owner${tabSuffix}Mobile`, mobile));
-    if (capacity)
+    const signer = contractSigners[i];
+    if (signer) {
+      const printName = signer.signatory.name.trim();
+      const capacity = signer.entityName
+        ? `${signer.signatory.capacity || "Director"} of ${signer.entityName}`
+        : signer.signatory.capacity || "Owner";
+      if (printName)
+        additionalOwnerTabs.push(
+          locked(`owner${tabSuffix}PrintName`, printName),
+        );
       additionalOwnerTabs.push(locked(`owner${tabSuffix}Capacity`, capacity));
+    }
   }
 
   // The DocuSign OWNER recipient routes to ownerSigners[0].email (the primary
@@ -379,7 +360,7 @@ export async function sendContractEnvelope(
   // Every value is a tab on the OWNER role (the first signer, issue #98), so the
   // customer sees the complete contract on open — derived Tender values, the
   // estimator's BC4 particulars, and the owner's print name. The Builder role
-  // (routingOrder 2) carries only its signature (defined in the template).
+  // carries only its signature (defined in the template).
   const ownerTextTabs: ContractTabValue[] = [
     locked("contractPrice", priceLabel),
     locked("contractPriceTotal", priceLabel),
@@ -470,7 +451,6 @@ export async function sendContractEnvelope(
         email: config.builderSignerEmail,
       },
       owners: ownerSigners,
-      // annexurePdfBase64,
       ownerTextTabs,
       ownerCheckboxTabs: [
         { tabLabel: "gstInclusive", selected: true },
@@ -499,17 +479,17 @@ export async function sendContractEnvelope(
             role: "BUILDER",
             name: config.builderSignerName,
             email: config.builderSignerEmail,
-            routingOrder: 2,
+            routingOrder: contractBuilderRoutingOrder(ownerSigners.length),
             recipientId: "",
             capacity: null,
             entityName: null,
             entityAbn: null,
           },
-          ...ownerSigners.map((signer) => ({
+          ...ownerSigners.map((signer, index) => ({
             role: "CUSTOMER" as const,
             name: signer.name,
             email: signer.email,
-            routingOrder: 1,
+            routingOrder: contractOwnerRoutingOrder(index),
             recipientId: "",
             capacity: signer.capacity ?? null,
             entityName: signer.entityName ?? null,

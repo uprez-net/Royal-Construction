@@ -3,6 +3,7 @@ import type { DocusignConfig } from "./config";
 import type { DocusignContext } from "./client";
 import type { EnvelopeRecipientRecord } from "./tender-envelope";
 import { attachSendAttemptCustomField } from "./envelope-send-attempt";
+import { MAX_OWNER_SIGNERS } from "@/lib/offer/workspace-model";
 
 // The Contract is the MBA BC4 licensed form, sent from a DocuSign template
 // (created once via scripts/docusign/create-bc4-template.ts) rather than a
@@ -10,7 +11,8 @@ import { attachSendAttemptCustomField } from "./envelope-send-attempt";
 // Customer-first (issue #98): EVERY contract value is a tab on the OWNER role
 // (routingOrder 1, signs first) — derived Tender values + the estimator's BC4
 // particulars, all locked/read-only — so the customer sees the complete
-// contract on open. The Builder (routingOrder 2) counter-signs. A particular
+// contract on open. Co-owners (`Owner2`..`Owner4`) sign next and the Builder
+// counter-signs last. A particular
 // the estimator leaves blank stays the template's locked-empty tab (read-only),
 // so the customer can't type into a builder field.
 export interface ContractTabValue {
@@ -36,18 +38,13 @@ export interface CreateContractEnvelopeArgs {
   readonly emailSubject: string;
   readonly builder: { readonly name: string; readonly email: string };
   // Ordered customer-side signers, primary first (collectOfferSigners order).
-  // The PRIMARY signs the BC4 form's owner line + carries all data tabs. Signers
-  // 2..N sign the appended "Owner Signature Schedule" annexure (annexurePdfBase64)
-  // — the single BC4 owner area only fits ~2 signatures before the Builder block,
-  // so co-owners/directors go on a clean generated page (ADR 0003). N=1 uses the
-  // plain templateRoles path (no annexure).
+  // The PRIMARY is the template's `Owner` role: it signs the BC4 owner line and
+  // carries every data tab. Signer k (k = 2..4) is the template's `Owner{k}`
+  // role and signs its own "SIGNED BY THE OWNER(S)" and Acknowledgement of Owner
+  // lines with its own link (ADR 0003). N=1 uses the single-owner template.
   readonly owners: readonly ContractOwnerSigner[];
-  // The "Owner Signature Schedule" PDF (base64) — required when owners.length > 1;
-  // its sigAnnex{k}/dateAnnex{k} anchors receive signers 2..N's signature tabs.
-  readonly annexurePdfBase64?: string | null;
   // All contract data goes on the primary OWNER (issue #98) so the customer sees
-  // a complete contract on open. The Builder (routingOrder 2) carries only its
-  // signature — no data tabs.
+  // a complete contract on open. The Builder carries only its signature.
   readonly ownerTextTabs: readonly ContractTabValue[];
   readonly ownerCheckboxTabs: readonly {
     readonly tabLabel: string;
@@ -61,22 +58,82 @@ export interface CreateContractEnvelopeResult {
   readonly recipients: readonly EnvelopeRecipientRecord[];
 }
 
+// The template role for the signer at `index` (0 = primary).
+export function contractOwnerRoleName(index: number): string {
+  return index === 0 ? "Owner" : `Owner${index + 1}`;
+}
+
+// Routing (ADR 0003). The primary signs first and carries the data; co-owners
+// sign next, in parallel, so each opens a contract the primary has completed;
+// the Builder counter-signs last. One owner keeps the original Owner 1 /
+// Builder 2.
+export function contractOwnerRoutingOrder(index: number): number {
+  return index === 0 ? 1 : 2;
+}
+
+export function contractBuilderRoutingOrder(ownerCount: number): number {
+  return ownerCount > 1 ? 3 : 2;
+}
+
+// DocuSign silently ignores a templateRoles entry whose roleName the template
+// does not have, so sending a co-owner to a template without their role would
+// create a live envelope in which that co-owner never gets a link. Read the
+// template's roles first and refuse instead. This runs before the create call,
+// so any failure here means nothing was sent: it is rethrown as a plain Error,
+// which the send treats as a definite rejection and releases its claim.
+async function assertTemplateHasOwnerRoles(
+  context: DocusignContext,
+  templateId: string,
+  ownerCount: number,
+): Promise<void> {
+  let roleNames: Set<string>;
+  try {
+    const templatesApi = new docusign.TemplatesApi(context.apiClient);
+    const recipients = await templatesApi.listRecipients(
+      context.accountId,
+      templateId,
+      {},
+    );
+    roleNames = new Set(
+      (recipients.signers ?? []).map((signer) =>
+        (signer.roleName ?? "").toLowerCase(),
+      ),
+    );
+  } catch (error) {
+    const status = (error as { response?: { status?: number } }).response
+      ?.status;
+    throw new Error(
+      `Could not read the DocuSign contract template's signer roles${status ? ` (HTTP ${status})` : ""}, so the Contract was not sent. Try again.`,
+    );
+  }
+  const missing = Array.from({ length: ownerCount }, (_, index) =>
+    contractOwnerRoleName(index),
+  ).filter((role) => !roleNames.has(role.toLowerCase()));
+  if (missing.length > 0) {
+    throw new Error(
+      `The DocuSign contract template for ${ownerCount} signatories has no ${missing.join(", ")} role, so not every owner would get a signing link. Recreate it with scripts/docusign/create-bc4-template-${ownerCount === 2 ? "default" : "multiple"}.ts and update its template id.`,
+    );
+  }
+}
+
 export async function createContractEnvelope(
   args: CreateContractEnvelopeArgs,
 ): Promise<CreateContractEnvelopeResult> {
   const { context, config, templateId, emailSubject } = args;
   const owners = args.owners;
   const primary = owners[0];
-  // Signers 2..N sign the Owner Signature Schedule (annexure). Without it, their
-  // sigAnnex{k} tabs would anchor to a document that was never attached, silently
-  // orphaning their signatures. Fail before creating the envelope (PR #124).
-  if (owners.length > 1 && !args.annexurePdfBase64) {
-    throw new Error(
-      "The owner signature schedule (annexure) is required when there is more than one signer.",
-    );
-  }
   if (!primary) {
     throw new Error("A contract envelope needs at least one owner signer.");
+  }
+  // The template has MAX_OWNER_SIGNERS owner roles; the send refuses more before
+  // it claims, so this only guards a direct caller.
+  if (owners.length > MAX_OWNER_SIGNERS) {
+    throw new Error(
+      `The BC4 contract has room for ${MAX_OWNER_SIGNERS} owner signatories; this contract has ${owners.length}.`,
+    );
+  }
+  if (owners.length > 1) {
+    await assertTemplateHasOwnerRoles(context, templateId, owners.length);
   }
 
   const textTab = (t: ContractTabValue) => ({
@@ -85,8 +142,8 @@ export async function createContractEnvelope(
     locked: t.locked ? "true" : "false",
   });
   // Customer-first (issue #98): the primary Owner (routingOrder 1) carries ALL
-  // data tabs so the customer opens a complete contract; the Builder counter-
-  // signs (routingOrder 2). A recipient always sees its own locked tabs.
+  // data tabs so the customer opens a complete contract. A recipient always
+  // sees its own locked tabs, and later recipients see them once it signs.
   const ownerTabs = {
     textTabs: args.ownerTextTabs.map(textTab),
     checkboxTabs: args.ownerCheckboxTabs.map((c) => ({
@@ -97,110 +154,31 @@ export async function createContractEnvelope(
     })),
   } as docusign.Tabs;
 
-  const builderRole: docusign.Signer = {
-    roleName: "Builder",
-    recipientId: "1",
-    name: args.builder.name,
-    email: args.builder.email,
-    routingOrder: "2",
-  };
-  const ownerRole: docusign.Signer = {
-    roleName: "Owner",
-    recipientId: "2",
-    name: primary.name,
-    email: primary.email,
-    routingOrder: "1",
-    tabs: ownerTabs,
-  };
+  // recipientIds follow the template: Builder 1, Owner 2, Owner{k} k+1. An
+  // Owner{k} role the template has but no signer fills (three owners on the
+  // four-slot template) is left out here, and DocuSign drops an unfilled role.
+  const templateRoles: docusign.TemplateRole[] = [
+    {
+      roleName: "Builder",
+      name: args.builder.name,
+      email: args.builder.email,
+      routingOrder: String(contractBuilderRoutingOrder(owners.length)),
+    },
+    ...owners.map<docusign.TemplateRole>((signer, index) => ({
+      roleName: contractOwnerRoleName(index),
+      name: signer.name,
+      email: signer.email,
+      routingOrder: String(contractOwnerRoutingOrder(index)),
+      ...(index === 0 ? { tabs: ownerTabs } : {}),
+    })),
+  ];
 
-  const envelopeDefinition: docusign.EnvelopeDefinition =
-    owners.length <= 1
-      ? {
-          // Single owner: the known-good templateRoles path (unchanged).
-          templateId,
-          emailSubject: emailSubject.slice(0, 100),
-          templateRoles: [builderRole, ownerRole],
-          status: "sent",
-        }
-      : {
-          // Multiple signers, two composite layers (ADR 0003):
-          //   1) the BC4 server template with Builder + primary Owner (data tabs);
-          //   2) an inline layer that ADDS the Owner Signature Schedule as
-          //      document 2 and signers 2..N, each anchored on the schedule's
-          //      sigAnnex{k}/dateAnnex{k} tokens.
-          // The document must be its own composite layer — a document placed in the
-          // server-template layer's inline template is silently dropped (verified).
-          emailSubject: emailSubject.slice(0, 100),
-          compositeTemplates: [
-            {
-              serverTemplates: [{ sequence: "1", templateId }],
-              inlineTemplates: [
-                {
-                  sequence: "2",
-                  recipients: { signers: [builderRole, ownerRole] },
-                },
-              ],
-            },
-            {
-              inlineTemplates: [
-                {
-                  sequence: "1",
-                  ...(args.annexurePdfBase64
-                    ? {
-                        documents: [
-                          {
-                            documentBase64: args.annexurePdfBase64,
-                            name: "Owner-Signature-Schedule.pdf",
-                            fileExtension: "pdf",
-                            documentId: "2",
-                          },
-                        ],
-                      }
-                    : {}),
-                  recipients: {
-                    signers: owners
-                      .slice(1)
-                      .map<docusign.Signer>((signer, index) => {
-                        const k = index + 1;
-                        return {
-                          recipientId: String(index + 3),
-                          // roleName lets us map DocuSign's re-numbered recipientId
-                          // back to this signer's capacity/entity on readback.
-                          roleName: `AnnexOwner${k}`,
-                          name: signer.name,
-                          email: signer.email,
-                          routingOrder: "1",
-                          tabs: {
-                            signHereTabs: [
-                              {
-                                anchorString: `sigAnnex${k}`,
-                                anchorUnits: "pixels",
-                                anchorXOffset: "0",
-                                anchorYOffset: "-8",
-                                // Fail loud if the schedule anchor is missing, rather
-                                // than silently leaving a signer with no signature tab.
-                                anchorIgnoreIfNotPresent: "false",
-                              },
-                            ],
-                            dateSignedTabs: [
-                              {
-                                anchorString: `dateAnnex${k}`,
-                                anchorUnits: "pixels",
-                                anchorXOffset: "0",
-                                anchorYOffset: "-3",
-                                anchorIgnoreIfNotPresent: "false",
-                              },
-                            ],
-                          } as docusign.Tabs,
-                        };
-                      }),
-                  },
-                },
-              ],
-            },
-          ],
-          status: "sent",
-        };
+  const envelopeDefinition: docusign.EnvelopeDefinition = {
+    templateId,
+    emailSubject: emailSubject.slice(0, 100),
+    templateRoles,
+    status: "sent",
+  };
 
   if (args.sendAttemptId) {
     attachSendAttemptCustomField(envelopeDefinition, args.sendAttemptId);
@@ -238,10 +216,10 @@ export async function createContractEnvelope(
     throw new Error("DocuSign did not return an envelope id.");
   }
 
-  // Composite templates re-number recipientIds, so read the actual recipients
-  // back and map our capacity/entity onto them by roleName (Builder / Owner /
-  // AnnexOwner{k}). The recorded recipientId then matches what the Connect webhook
-  // reports, so per-signer status updates land on the right EnvelopeSignature.
+  // Read the actual recipients back and map our capacity/entity onto them by
+  // roleName (Builder / Owner / Owner{k}), so the recorded recipientId is the
+  // one the Connect webhook reports and per-signer status lands on the right
+  // EnvelopeSignature.
   const recipients: EnvelopeRecipientRecord[] = [];
   try {
     const list = await envelopesApi.listRecipients(
@@ -253,14 +231,15 @@ export async function createContractEnvelope(
     for (const signer of list.signers ?? []) {
       const roleName = (signer.roleName ?? "").toLowerCase();
       const signerEmail = (signer.email ?? "").trim().toLowerCase();
+      const coOwner = /^owner(\d+)$/.exec(roleName);
       let role: "BUILDER" | "CUSTOMER" = "CUSTOMER";
       let source: ContractOwnerSigner | undefined;
       if (roleName === "builder") {
         role = "BUILDER";
       } else if (roleName === "owner") {
         source = owners[0];
-      } else if (roleName.startsWith("annexowner")) {
-        source = owners[Number(roleName.slice("annexowner".length))];
+      } else if (coOwner) {
+        source = owners[Number(coOwner[1]) - 1];
       } else {
         // No/unknown roleName: classify by EMAIL rather than defaulting everyone
         // to CUSTOMER, which recorded the builder as a customer signer and
@@ -279,7 +258,10 @@ export async function createContractEnvelope(
         name: signer.name ?? source?.name ?? "",
         email: signer.email ?? source?.email ?? "",
         routingOrder: Number(
-          signer.routingOrder ?? (role === "BUILDER" ? 2 : 1),
+          signer.routingOrder
+            ?? (role === "BUILDER"
+              ? contractBuilderRoutingOrder(owners.length)
+              : 1),
         ),
         recipientId: signer.recipientId ?? "",
         capacity: source?.capacity ?? null,
@@ -292,22 +274,17 @@ export async function createContractEnvelope(
   }
   // Defensive: record any INTENDED signer the readback did not return, so no
   // signer is lost from the audit trail. This must handle a PARTIAL list, not
-  // just a completely empty one — DocuSign returning 3 of 11 signers previously
-  // left the other 8 unrecorded, and the completion webhook could then never
-  // correlate their signatures (PR #124 review).
+  // just a completely empty one (PR #124 review).
   //
-  // Do NOT guess recipientIds for a composite envelope: composite templates
-  // renumber recipients, so a guessed id could make the Connect webhook (which
-  // matches by id first) update the WRONG EnvelopeSignature (codex #3). Emit an
-  // empty id (→ persisted as null) so the webhook falls back to email matching,
-  // which is unique per signer (codex #2). The single-owner templateRoles path
-  // keeps its deterministic ids (Builder 1 / Owner 2), which DocuSign does not
-  // renumber — but only trust those when nothing was read back at all, since a
-  // partial readback means the numbering is already not what we assumed.
-  const isComposite = owners.length > 1;
+  // The template's recipientIds (Builder 1, Owner 2, Owner{k} k+1) are only
+  // trusted when nothing was read back at all: a partial readback means the
+  // numbering is already not what we assumed, and a guessed id could make the
+  // Connect webhook (which matches by id first) update the WRONG
+  // EnvelopeSignature (codex #3). An empty id (→ persisted as null) makes the
+  // webhook fall back to email matching, which is unique per signer (codex #2).
   const readbackWasEmpty = recipients.length === 0;
   const deterministicId = (fallback: string) =>
-    isComposite || !readbackWasEmpty ? "" : fallback;
+    readbackWasEmpty ? fallback : "";
   const recorded = new Set(
     recipients.map((recipient) => recipient.email.trim().toLowerCase()),
   );
@@ -316,7 +293,7 @@ export async function createContractEnvelope(
       role: "BUILDER",
       name: args.builder.name,
       email: args.builder.email,
-      routingOrder: 2,
+      routingOrder: contractBuilderRoutingOrder(owners.length),
       recipientId: deterministicId("1"),
       capacity: null,
       entityName: null,
@@ -331,7 +308,7 @@ export async function createContractEnvelope(
       role: "CUSTOMER",
       name: signer.name,
       email: signer.email,
-      routingOrder: 1,
+      routingOrder: contractOwnerRoutingOrder(index),
       recipientId: deterministicId(String(index + 2)),
       capacity: signer.capacity ?? null,
       entityName: signer.entityName ?? null,

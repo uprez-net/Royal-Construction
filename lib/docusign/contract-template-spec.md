@@ -31,8 +31,9 @@ fills them all.
   the pre-ticked Schedule 1 checklist (locked) — plus the owner's own fields:
   agreement signature, Schedule 1 acknowledgment signature + date + print name +
   capacity, and the agreement date sentence (day / month / year).
-- `Builder` — routing **2**. Counter-signs to execute; carries only its
-  signature (no data tabs).
+- `Builder` — routing **2** (**3** when there are co-owners; see the
+  multi-owner section). Counter-signs to execute; carries only its signature
+  (no data tabs).
 
 Why all data is on the Owner role: with customer-first routing the Builder signs
 second, and DocuSign does not show a later recipient's field values to an earlier
@@ -89,55 +90,69 @@ webform reflows per-row), so all stages render in one compact field —
 needed, attach a generated payment-schedule annexure to the envelope (the form
 itself invites attached schedules).
 
-## Multi-owner / director signers (implemented — issues #103, #111, #120; ADR 0003)
+## Multi-owner / director signers (issues #103, #111, #120, #142; ADR 0003)
 
 The offer models `owners[]` (individuals + companies with N director signatories).
 Every owner is **named** on the contract (`ownerNames` = `formatOwnerNamesLine`,
 e.g. "A & B & ABC Pty Ltd (ABN/ACN …)") and each signer is a **separate DocuSign
-recipient** (routing 1, parallel) with its own tracked link + `EnvelopeSignature`
-row (capacity/entity). The base template is **not** regenerated — this is all done
-at send time.
+recipient** with its own tracked link + `EnvelopeSignature` row (capacity/entity).
+Signers are `collectOfferSigners(owners)` order: each individual owner, then each
+company director.
 
-### The constraint (confirmed from the PDF)
+### Three templates, chosen by signer count
 
-`pdftotext` on the blank BC4 shows only `owners_0_*` tokens + a single
-`signed_by_owners_value` anchor (the MBA webform reflows single `_0_` rows), and
-the `SIGNED BY THE OWNER(S)` area has ~59pt of clear space before the Builder line
-— room for the primary **+ ~1** signature only. So extra signatures cannot stack in
-that area.
+| Signers | Template | Env var | Script |
+| --- | --- | --- | --- |
+| 1 | `MBA_BC4_Contract_vMar2025.pdf` | `DOCUSIGN_CONTRACT_TEMPLATE_ID` | `create-bc4-template-single.ts` |
+| 2 | `MBA_BC4_Contract_vMar2025_4owners_1.pdf` | `DOCUSIGN_CONTRACT__DEFAULT_TEMPLATE_ID` | `create-bc4-template-default.ts` |
+| 3–4 | `MBA_BC4_Contract_vMar2025_MoreThan2Owners.pdf` | `DOCUSIGN_CONTRACT__MULTIPLE_TEMPLATE_ID` | `create-bc4-template-multiple.ts` |
 
-### Approach: primary on the form, everyone else on an appended schedule
+The 2- and 4-owner PDFs carry a slot per extra owner: an "ADDITIONAL OWNERS" row
+on page ii (`owners_{k}_owner_*_value`), a signature on page iii
+(`signed_by_owner_{k}_value`) and an Acknowledgement of Owner block on page v
+(`acknowledgement_of_owner_docusign_{k}_{signature,date,name,capacity}_value`),
+for k = 1..3.
 
-- **N = 1** — the plain `templateId` + `templateRoles` path (Builder + Owner),
-  unchanged and known-good.
-- **N > 1** — the send generates an **"Owner Signature Schedule"** PDF
-  (`lib/offer/contract-annexure-html.ts` → `generatePDF`), one clean block per
-  co-owner/director with `sigAnnex{k}` / `dateAnnex{k}` anchor tokens, and builds
-  the envelope from **two composite-template layers**:
-  1. the BC4 server template with `Builder` + primary `Owner` (all data tabs; the
-     primary signs the BC4 form's owner line);
-  2. an inline layer that **adds the schedule as document 2** plus signers 2..N,
-     each `signHere`/`dateSigned` anchored on `sigAnnex{k}`/`dateAnnex{k}`.
-  The document **must** be its own composite layer — a document placed inside the
-  server-template layer's inline template is silently dropped (verified).
-- Composite templates **re-number recipientIds**, so the send reads recipients back
-  via `listRecipients` and maps capacity/entity by roleName (`Builder` / `Owner` /
-  `AnnexOwner{k}`); the recorded id then matches the Connect webhook's.
-- **Bounded max** = 10 signatories (`offer-contract-sign.ts`); beyond that the send
-  is refused with a clear message (never silently dropped). Data tabs stay on the
-  primary Owner so the customer opens a complete contract (customer-first, #98).
+### Roles
 
-`createContractEnvelope` takes an ordered `owners: {name,email,capacity,entityName,
-entityAbn}[]` + `annexurePdfBase64`; `collectOfferSigners(owners)` is the shared
-ordered list (same one the Tender uses).
+- `Owner` — routing **1**. The primary signer. Carries every data tab, including
+  the co-owners' page ii rows and their page v print name + capacity (locked).
+- `Owner2`..`Owner4` — routing **2**, in parallel. Signer k signs only its own
+  page iii signature and page v acknowledgement signature + date. They sign
+  after the primary so each opens a contract the primary has already completed.
+- `Builder` — routing **3**. Counter-signs last.
 
-### Verified (sandbox — account-d/demo)
+recipientIds are Builder 1, Owner 2, `Owner{k}` k+1. The send fills the roles
+with `templateRoles`; an `Owner{k}` with no signer (three owners on the four-slot
+template) is left out, and DocuSign drops the unfilled role. The page v print
+name + capacity in slot k name **signer** k, not owner party k, because a company
+with two directors is one party but two signers.
 
-A 4-signer send (2 individuals + 1 company × 2 directors) confirmed: document 2
-(the schedule) is attached; the primary signs the BC4 form (p5 owner line + p7
-acknowledgment); the builder counter-signs (p5); the 3 co-owners/directors each get
-a `sigAnnex` tab on the schedule (y = 220 / 331 / 442, no overlap); every signer is
-a distinct RO-1 recipient with its own link; recipientIds + capacity/entity read
-back correctly. Remaining: exercise the full `sendContractForSignature` path (a
-real CONTRACT_DRAFT offer) end-to-end, and confirm the Connect webhook updates each
-`EnvelopeSignature` by the read-back recipientId.
+DocuSign silently ignores a `templateRoles` entry whose role the template lacks,
+so `createContractEnvelope` reads the template's roles first and refuses (nothing
+sent, claim released) when an `Owner{k}` is missing — a template created before
+the per-owner roles existed fails loudly instead of leaving a co-owner with no
+link.
+
+**Bounded max** = 4 signatories (`MAX_OWNER_SIGNERS`), enforced at offer send by
+`collectOwnerIssues` so an offer cannot reach Contract with more signers than the
+form holds.
+
+### History
+
+From #120 until August 2026, co-owners signed an appended "Owner Signature
+Schedule" (`lib/offer/contract-annexure-html.ts`) attached through a composite
+template. The 2- and 4-owner PDFs replaced it, but the first version of their
+templates put every owner's signature on the single `Owner` role, and the
+annexure check in `createContractEnvelope` stayed, so every multi-signer Contract
+was refused. Each co-owner now has their own role; the annexure module is no
+longer used by the Contract.
+
+### After changing a template script
+
+Re-run the script against the matching PDF in `public/` for the DocuSign account
+(sandbox, then production), and set the printed id in that environment's env
+var. Then send a real 2-owner Contract in the sandbox and confirm: each owner
+receives their own email; Owner2's link opens after the primary signs and shows
+the completed data; the Builder's link arrives last; each `EnvelopeSignature`
+row updates from the Connect webhook.

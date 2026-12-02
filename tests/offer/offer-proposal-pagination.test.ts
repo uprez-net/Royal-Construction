@@ -341,10 +341,12 @@ test("a single-signer Tender keeps one execution page", () => {
 });
 
 test("the contract annexure paginates its overflow signers (PR #124)", () => {
-  // The annexure exists to carry MAX_OWNER_SIGNERS - 1 overflow signers — the
-  // exact case where a single page overflowed and could split a signature block
-  // away from the name it belongs to.
-  const signers = Array.from({ length: MAX_OWNER_SIGNERS - 1 }, (_, i) => ({
+  // Nine overflow signers: the case where a single page overflowed and could
+  // split a signature block away from the name it belongs to. A fixed count,
+  // not MAX_OWNER_SIGNERS - 1: the Contract no longer sends this annexure (each
+  // co-owner signs the BC4 form as their own role), so the cap says nothing
+  // about it.
+  const signers = Array.from({ length: 9 }, (_, i) => ({
     name: `Director ${i + 1}`,
     capacity: "Director",
     entityName: "Rakhi Pty Ltd",
