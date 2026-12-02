@@ -25,8 +25,11 @@
  * EMAIL remains a single shared field (`owners_0_owner_email_value`).
  *
  * Roles (customer-first, issue #98): `Owner` (routingOrder 1 — the primary
- * authorised signatory, signs FIRST) and `Builder` (routingOrder 2 —
- * counter-signs to execute). EVERY value printed on the contract is a tab on
+ * authorised signatory, signs FIRST), one `Owner{k}` per additional owner
+ * (routingOrder 2 — each signs their own lines with their own link) and
+ * `Builder` (routingOrder 3 — counter-signs to execute). An `Owner{k}` the
+ * send does not fill is dropped from the envelope by DocuSign, so the
+ * four-owner template also serves three. EVERY value printed on the contract is a tab on
  * the Owner role: the values our send action fills from the signed Tender + the
  * estimator's BC4 particulars, the builder-identity constants, and the
  * pre-ticked Schedule 1 checklist — all locked/read-only for the owner. A
@@ -188,6 +191,9 @@ function additionalOwnerTabs(locked: { locked: true }): docusign.Text[] {
   ]);
 }
 
+// The co-owners' printed name + capacity on page v are contract DATA the send
+// fills (locked) from the owner parties, so they sit on the primary Owner with
+// every other value — the primary must not be able to type a co-owner's name.
 function additionalOwnerAcknowledgmentTabs(locked: {
   locked: boolean;
 }): docusign.Text[] {
@@ -219,6 +225,30 @@ function builderTabs(): docusign.Tabs {
   } as docusign.Tabs;
 }
 
+// Each additional owner is their OWN recipient (role `Owner{i+1}`), so they get
+// their own signing link and sign their own lines: page iii "SIGNED BY THE
+// OWNER(S):" and the page v Acknowledgement of Owner. Their signature tabs used
+// to sit on the primary Owner, which had the primary sign in a co-owner's place.
+function coOwnerTabs(i: number): docusign.Tabs {
+  return {
+    signHereTabs: [
+      signHereTab(`signed_by_owner_${i}_value`),
+      signHereTab(`acknowledgement_of_owner_docusign_${i}_signature_value`),
+    ],
+    dateSignedTabs: [
+      dateSignedTab(`acknowledgement_of_owner_docusign_${i}_date_value`),
+    ],
+  } as docusign.Tabs;
+}
+
+// Routing (ADR 0003): the primary Owner signs first and carries all the data;
+// the co-owners sign next, in parallel, so each opens a contract the primary has
+// already completed (DocuSign does not reliably show one recipient's values to
+// another who signs at the same time); the Builder counter-signs last.
+const OWNER_ROUTING_ORDER = "1";
+const CO_OWNER_ROUTING_ORDER = "2";
+const BUILDER_ROUTING_ORDER = "3";
+
 // The Owner signs FIRST (routingOrder 1). Every value on the contract is a tab
 // on THIS recipient so the customer sees it read-only the moment they open the
 // envelope (see the file header for why). Three groups:
@@ -236,15 +266,7 @@ function ownerTabs(): docusign.Tabs {
     signHereTabs: [
       signHereTab("signed_by_owners_value"),
       signHereTab("acknowledgement_of_owner_docusign_0_signature_value"),
-      // Additional owners (issue #142) — page iii "SIGNED BY THE OWNER(S):"
-      // and page v Acknowledgement of Owner each carry one more SignHere
-      // anchor per additional owner, to the right of the Owner 1 anchor.
-      ...ADDITIONAL_OWNER_INDEXES.map((i) =>
-        signHereTab(`signed_by_owner_${i}_value`),
-      ),
-      ...ADDITIONAL_OWNER_INDEXES.map((i) =>
-        signHereTab(`acknowledgement_of_owner_docusign_${i}_signature_value`),
-      ),
+      // The additional owners' signatures are on their own roles (coOwnerTabs).
     ],
     dateSignedTabs: [
       dateSignedTab("acknowledgement_of_owner_docusign_0_date_value"),
@@ -414,8 +436,8 @@ function ownerTabs(): docusign.Tabs {
       ),
       // Additional owners (issue #142) — page v Acknowledgement of Owner each
       // carry one more PrintName + Capacity tab per additional owner, to the
-      // right of the Owner 1 tabs.
-      ...additionalOwnerAcknowledgmentTabs({ locked: false }),
+      // right of the Owner 1 tabs. Locked: the send fills them.
+      ...additionalOwnerAcknowledgmentTabs({ locked: true }),
     ],
     checkboxTabs: [
       // Derived contract terms — value set by the send action, LOCKED so the
@@ -484,23 +506,30 @@ async function main() {
       },
     ],
     recipients: {
-      // Customer-first (issue #98): the Owner signs first (routingOrder 1) and
-      // carries all the contract data; the Builder counter-signs (routingOrder
-      // 2). recipientIds are unchanged so the send action + Connect webhook keep
-      // matching Builder=1 / Owner=2 by id.
+      // Customer-first (issue #98): the Owner signs first and carries all the
+      // contract data, the co-owners sign next, and the Builder counter-signs
+      // last. recipientIds are Builder=1, Owner=2, Owner{k}=k+1, which the send
+      // and the Connect webhook rely on. The role names are what
+      // lib/docusign/contract-envelope.ts checks before it sends.
       signers: [
         {
           roleName: "Builder",
           recipientId: "1",
-          routingOrder: "2",
+          routingOrder: BUILDER_ROUTING_ORDER,
           tabs: builderTabs(),
         },
         {
           roleName: "Owner",
           recipientId: "2",
-          routingOrder: "1",
+          routingOrder: OWNER_ROUTING_ORDER,
           tabs: ownerTabs(),
         },
+        ...ADDITIONAL_OWNER_INDEXES.map<docusign.Signer>((i) => ({
+          roleName: `Owner${i + 1}`,
+          recipientId: String(i + 2),
+          routingOrder: CO_OWNER_ROUTING_ORDER,
+          tabs: coOwnerTabs(i),
+        })),
       ],
     },
   };

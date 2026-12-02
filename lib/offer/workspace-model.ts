@@ -449,8 +449,9 @@ export type OfferSignerContext = {
 };
 
 // Every customer-side signer across all owners, in owner-then-signatory order —
-// the exact set of DocuSign recipients (all routingOrder 1; builder counter-
-// signs last). Each individual owner contributes one signer; each company owner
+// the exact set of DocuSign recipients (the offer and Tender send them all at
+// routingOrder 1; the Contract's co-owners sign after the primary; the builder
+// counter-signs last). Each individual owner contributes one signer; each company owner
 // contributes one per director.
 export function collectOfferSigners(
   owners: readonly OfferOwner[],
@@ -500,14 +501,14 @@ export function collectOfferSignerLabels(
 const OWNER_EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 // Hard ceiling on customer-side signatories (individual owners + company
-// directors). The BC4 contract flow fans these out to DocuSign — the primary
-// signs the form, the rest sign the appended Owner Signature Schedule — and the
-// contract-envelope build rejects more than this. Enforced HERE (the shared
-// owner gate) so an oversized party set is blocked at OFFER send, before Job
-// setup locks, instead of only failing later at Contract signing with the Tender
-// already signed and no normal path forward (PR #124 review). Keep in sync with
-// the contract-envelope cap that imports it.
-export const MAX_OWNER_SIGNERS = 10;
+// directors). The BC4 contract templates carry four owner signing slots — the
+// `Owner` role plus `Owner2`..`Owner4`, each signing its own lines on the form
+// (scripts/docusign/create-bc4-template-multiple.ts) — and the contract-envelope
+// build rejects more than this. Enforced HERE (the shared owner gate) so an
+// oversized party set is blocked at OFFER send, before Job setup locks, instead
+// of only failing later at Contract signing with the Tender already signed and
+// no normal path forward (PR #124 review). The contract envelope imports it.
+export const MAX_OWNER_SIGNERS = 4;
 
 // Completeness issues for the owner party set (codex review; issues #109/#110/
 // #103): every owner needs a name and a Current Location, and every signatory a
