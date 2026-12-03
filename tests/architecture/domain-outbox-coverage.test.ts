@@ -42,9 +42,20 @@ const sources = SEARCH_ROOTS.flatMap((dir) => sourceFiles(dir)).filter(
 
 const corpus = sources.map((file) => readFileSync(file, "utf8")).join("\n");
 
+/**
+ * Kinds nothing produces any more, kept in the enum only because past rows
+ * carry them. Each says why; the schema comment on the kind says it too.
+ */
+const RETIRED: ReadonlyMap<OutboxEventKind, string> = new Map([
+  [
+    OutboxEventKind.OWNER_CALL_PLACE,
+    "owner calls moved to services/owner-calls, which keys them on the Call row; production has rows of this kind",
+  ],
+]);
+
 test("every declared outbox kind has a producer", () => {
   const unused = Object.values(OutboxEventKind).filter(
-    (kind) => !corpus.includes(`OutboxEventKind.${kind}`),
+    (kind) => !RETIRED.has(kind) && !corpus.includes(`OutboxEventKind.${kind}`),
   );
   assert.deepEqual(
     unused,
@@ -70,4 +81,13 @@ test("the outbox is reached through the guard, not by hand", () => {
     [],
     "Write to OutboxEvent through lib/domain/outbox.ts so the claim and the status transitions stay in one place.",
   );
+});
+
+test("a retired outbox kind stays retired: nothing enqueues it again", () => {
+  for (const kind of RETIRED.keys()) {
+    assert.ok(
+      !corpus.includes(`OutboxEventKind.${kind}`),
+      `${kind} is listed as retired but something enqueues it; take it off the list.`,
+    );
+  }
 });

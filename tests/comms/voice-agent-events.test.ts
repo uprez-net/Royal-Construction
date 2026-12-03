@@ -147,7 +147,6 @@ test("events are kept only for the call the stream's token named", async () => {
   const other = recordingDb({
     "call.findUnique": {
       id: "call-1",
-      ownerCall: null,
       providerCallId: "v3:other",
     },
   });
@@ -161,12 +160,8 @@ test("events are kept only for the call the stream's token named", async () => {
   );
   assert.deepEqual(other.writes(), []);
 
-  const owner = recordingDb({
-    "call.findUnique": {
-      id: "call-1",
-      ownerCall: { id: "oc-1" },
-      providerCallId: "v3:abc",
-    },
+  const mine = recordingDb({
+    "call.findUnique": { id: "call-1", providerCallId: "v3:abc" },
   });
   await recordVoiceAgentEvents(
     systemPrincipal("comms-webhook"),
@@ -176,13 +171,13 @@ test("events are kept only for the call the stream's token named", async () => {
         { at, detail: { answer: "y".repeat(10_000) }, kind: "desk.lookup" },
       ],
     },
-    owner.db,
+    mine.db,
   );
   const row = (
-    owner.writes()[0].args as {
-      data: { ownerCallId: string; detail: { answer: string } }[];
+    mine.writes()[0].args as {
+      data: { callId: string; detail: { answer: string } }[];
     }
   ).data[0];
-  assert.equal(row.ownerCallId, "oc-1", "filed on the owner call too");
+  assert.equal(row.callId, "call-1");
   assert.ok(row.detail.answer.length <= 4_000, "a runaway answer is bounded");
 });

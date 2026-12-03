@@ -1,0 +1,62 @@
+{
+  "name": "royal-owner-calls",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Royal Constructions' owner calls: Mili rings the owner from Hermes's Telnyx number, briefs them, and hands what they ask for to Hermes on the same server.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "pnpm@9.15.9",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "dev": "tsc -p tsconfig.build.json && node --env-file-if-exists=.env dist/index.js",
+    "generate": "prisma generate",
+    "postinstall": "prisma generate",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check:schema": "python3 scripts/schema-subset.py --check",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.6",
+    "@prisma/adapter-pg": "7.10.0",
+    "@prisma/client": "7.10.0",
+    "@sentry/node": "11.12.0",
+    "@vercel/blob": "2.4.0",
+    "ai": "7.0.105",
+    "date-fns": "4.3.0",
+    "date-fns-tz": "3.2.0",
+    "hono": "4.13.16",
+    "mpg123-decoder": "1.0.3",
+    "pg": "8.21.0",
+    "pino": "10.4.0",
+    "prisma": "7.10.0",
+    "ws": "8.21.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.4",
+    "@types/node": "^24",
+    "@types/pg": "8.20.0",
+    "@types/ws": "8.18.2",
+    "eslint": "9.39.4",
+    "prettier": "3.8.3",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.59.4",
+    "vitest": "5.0.5"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/engines",
+      "prisma"
+    ],
+    "overrides": {
+      "minimatch@>=7.0.0 <11.0.1": "11.0.4"
+    }
+  }
+}

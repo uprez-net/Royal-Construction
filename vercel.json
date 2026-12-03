@@ -52,10 +52,6 @@
     {
       "path": "/api/cron/agent-approval-expiry",
       "schedule": "15 * * * *"
-    },
-    {
-      "path": "/api/cron/owner-calls",
-      "schedule": "15 * * * *"
     }
   ]
 }

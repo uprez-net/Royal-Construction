@@ -12,7 +12,6 @@ import type {
   DialOutcome,
 } from "../../ports/comms";
 import { VOICE_AGENT_MAX_SECONDS } from "./voice-agent";
-import { OWNER_CALL_MAX_SECONDS } from "./voice-agent-owner-call";
 
 // What a call does next, as neutral instructions (file 01 §10).
 //
@@ -27,10 +26,11 @@ import { OWNER_CALL_MAX_SECONDS } from "./voice-agent-owner-call";
 // Outbound:  customer answers → greeting [+ "this call is recorded"]
 //            → staff (browser, or the phone picked) → if nobody picks up,
 //            apologise
-// Owner:     the owner line answers → Mili, recorded, with the briefing
-//            Hermes asked for (owner-call.ts) → hang up, however she ends.
-//            Nobody else is rung: the owner is who the team would put them
-//            through to.
+// Owner:     Mili's briefing calls to the owner are placed and run by the
+//            owner-calls service on Hermes's server (services/owner-calls),
+//            on its own Telnyx number; their events never come here. One
+//            that somehow did (a call in flight at the cut-over) is hung up,
+//            never put through to staff.
 //
 // An inbound call never rings a staff browser: the business number itself
 // answers every call, and the office mobile is only the fallback.
@@ -214,36 +214,14 @@ function outboundUnavailable(): FlowDecision {
 }
 
 /**
- * A briefing call to the owner line: Mili takes it as soon as it is answered.
- * Recorded, with no declaration first: it is the business owner's own call,
- * placed on their own assistant's request, and they asked for these calls to
- * be kept (recording and transcript) for the admin's Agent calls page.
+ * An owner call: placed by the owner-calls service (services/owner-calls),
+ * not by the app. Outbound to Mili, never to staff.
  */
 function isOwnerCall(call: CallForFlow): boolean {
   return (
     call.direction === CommsDirection.OUTBOUND
     && call.staffTarget === CallStaffTarget.AGENT
   );
-}
-
-function answerOwnerCall(ctx: CallFlowContext): FlowDecision {
-  if (!ctx.channel.voiceAgent) {
-    // Mili was switched off between ringing and answering.
-    return {
-      instructions: [{ op: "hangup" }],
-      step: CallFlowStep.ENDED,
-    };
-  }
-  return {
-    instructions: [
-      {
-        maxSeconds: OWNER_CALL_MAX_SECONDS,
-        op: "connectAgent",
-        record: true,
-      },
-    ],
-    step: CallFlowStep.AGENT,
-  };
 }
 
 /** The first thing a customer hears: an inbound call arrived, or an outbound one was answered. */
@@ -254,7 +232,9 @@ export function decideCallStart(
   if (call.direction === CommsDirection.INBOUND) {
     return answerInbound(call, ctx);
   }
-  if (isOwnerCall(call)) return answerOwnerCall(ctx);
+  if (isOwnerCall(call)) {
+    return { instructions: [{ op: "hangup" }], step: CallFlowStep.ENDED };
+  }
   if (ctx.channel.recordingMode === "consented") {
     // Told, not asked: staying on the line is consent.
     const declared = {

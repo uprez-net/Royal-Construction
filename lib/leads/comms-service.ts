@@ -275,14 +275,6 @@ export function fetchAgentCall(
   );
 }
 
-export function cancelAgentCall(ownerCallId: string): Promise<OwnerCallDto> {
-  return unwrap(
-    `/api/comms/agent-calls/${encodeURIComponent(ownerCallId)}/cancel`,
-    { method: "POST" },
-    "Could not cancel the call.",
-  );
-}
-
 export function hangupCall(callId: string): Promise<CallDto> {
   return unwrap(
     `/api/calls/${encodeURIComponent(callId)}/hangup`,

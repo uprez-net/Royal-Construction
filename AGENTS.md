@@ -233,6 +233,32 @@ suite, Prettier config, Dockerfile and workflow
 - Group rules stay in `lib/domain/projects/whatsapp`; the bridge decides
   nothing about projects, it only forwards the groups the app has mapped.
 
+`services/owner-calls` is where owner calls live: Mili ringing the business
+owner for Hermes (the owner's assistant, "Agent Factory"), from Hermes's own
+Telnyx number, on Hermes's server. Same package rules as the bridge, plus:
+
+- **The owner-call rules moved there; they are not copied.** Scheduling,
+  placing, the post-call handoff (revisions, RESULT lines, the ten-minute
+  check, voicemail and silence) and Mili's owner-call setup exist only in
+  `services/owner-calls/src/domain`. The app keeps the owner line
+  (`lib/domain/comms/owner-line.ts`) and read-only readers for Admin → Agent
+  calls (`lib/domain/comms/calls/owner-call*.ts`). A rule for owner calls is
+  written in the service; do not grow one back in the app.
+- **One database, the app's schema.** The service writes Royal's production
+  tables and never migrates. Its `prisma/schema.prisma` is generated from the
+  app's by `services/owner-calls/scripts/schema-subset.py`, and its CI fails
+  when they drift, so a change to an owner-call table changes the app's
+  schema and migration first, then the subset.
+- **Hermes talks to it through a skill**, not the Eve MCP channel:
+  `services/owner-calls/skill/royal-owner-calls`, installed by the deploy into
+  the `royal-construction` profile only. `docs/hermes-owner-calls.md` is the
+  behaviour; the service README is the setup.
+
+**The Hermes server is changed by CI only.** `.github/hermes-server/deploy.sh`
+installs a service release there (systemd user units, no Docker, a Caddy site
+per service, a health check with rollback), run by each service's workflow
+over SSH. Never hand-edit the server; change the repo and deploy.
+
 ## The suite runs on Vitest
 
 `node:test` is gone (issue #326). A new test imports `test`/`describe`/`it` and

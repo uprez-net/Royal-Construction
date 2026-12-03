@@ -25,9 +25,8 @@ export const VOICE_AGENT_NAME = "Mili";
 /**
  * An inbound conversation longer than this is ended. Her audio runs inside
  * one Vercel Function invocation (app/api/comms/voice-agent/[provider]/
- * route.ts), whose maxDuration sits above the longest call she takes — an
- * owner call, OWNER_CALL_MAX_SECONDS — so this is well inside it: a function
- * stopped by the platform mid-sentence would leave the caller in silence.
+ * route.ts), whose maxDuration (300 s) sits above it: a function stopped by
+ * the platform mid-sentence would leave the caller in silence.
  */
 export const VOICE_AGENT_MAX_SECONDS = 270;
 
@@ -84,18 +83,6 @@ export type VoiceSilencePolicy = {
 
 /** Inbound callers: 8 s, two follow-ups, whether or not they have spoken. */
 export const DEFAULT_VOICE_SILENCE_POLICY: VoiceSilencePolicy = {
-  followUps: VOICE_AGENT_SILENCE_FOLLOW_UPS,
-  silenceMs: SILENCE_MS,
-};
-
-/**
- * The owner Mili rang: 6 s of quiet after the greeting and one follow-up
- * (about 12 s) before the goodbye, then 8 s and two follow-ups once they are
- * talking, since a pause there is more likely a person thinking.
- */
-export const OWNER_CALL_SILENCE_POLICY: VoiceSilencePolicy = {
-  firstFollowUps: 1,
-  firstSilenceMs: 6_000,
   followUps: VOICE_AGENT_SILENCE_FOLLOW_UPS,
   silenceMs: SILENCE_MS,
 };

@@ -71,9 +71,42 @@ match" until then.
 
 ## Deploying
 
-The bridge runs from its Dockerfile anywhere that keeps a persistent disk at
-`/data` and reaches the app over HTTPS. CI only checks that the image builds;
-it does not deploy.
+The bridge runs anywhere that keeps a persistent disk and reaches the app over
+HTTPS: from its Dockerfile (Railway, Compose), or without Docker on the Hermes
+server, where CI deploys it.
+
+### The Hermes server (CI deploys, no Docker)
+
+The bridge runs there as the systemd user service `royal-whatsapp-bridge`,
+beside the owner-calls service, on loopback port 8080 behind Caddy. Only CI
+changes the server: `.github/workflows/whatsapp-bridge.yml` deploys on a push
+to `main` through `.github/hermes-server/deploy.sh`, **once the repository
+variable `WHATSAPP_BRIDGE_HOST` is `hermes`**. Until then it deploys nothing,
+and Railway (below) stays live.
+
+Cutting over from Railway, once:
+
+1. Check the settings in the GitHub environment `hermes-server` (deployments
+   from `main` only). The deploy rebuilds `shared/.env` from it on every run
+   and fails naming anything required that is missing. **Secrets**:
+   `BRIDGE_API_TOKEN`, `BRIDGE_WEBHOOK_SECRET` (as on Railway). **Variables**:
+   `APP_WEBHOOK_URL`, `BRIDGE_DOMAIN` (`whatsapp.<server-ip-dashed>.sslip.io`,
+   which points at the server by itself; not the bare sslip.io name, which the
+   server's Caddyfile already serves for Hermes), and optionally `LOG_LEVEL`,
+   `MEDIA_RETENTION_DAYS`, `MEDIA_MAX_BYTES`. The unit sets `HOST`, `PORT` and
+   `DATA_DIR` itself; the Caddy site for `BRIDGE_DOMAIN` is written for you.
+   Change a setting there, never on the server, and re-run the workflow.
+2. Stop the Railway service. Never run both: two linked sessions on one
+   number deliver every event twice.
+3. Set `WHATSAPP_BRIDGE_HOST=hermes` (Settings › Variables › Actions) and run
+   the workflow with `force`.
+4. Set the app's `WHATSAPP_BRIDGE_URL=https://<BRIDGE_DOMAIN>` and **scan a new
+   QR** on Admin › WhatsApp bridge. Railway's volume is not copied over, so the
+   server starts unlinked. Then press **Resync** there, so the app sends its
+   group mappings again (the daily sweep would, too).
+
+State lives in `~/services/royal-whatsapp-bridge/shared/data` and survives
+every release. Logs: `journalctl --user -u royal-whatsapp-bridge -f`.
 
 ### Railway
 

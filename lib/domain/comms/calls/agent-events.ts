@@ -6,13 +6,13 @@ import type { DomainPrincipal } from "../../principal";
 
 // The log of an agent call: what happened, in order, kept for the office.
 //
-// Two sources write to it. The owner-call commands (owner-call.ts) record a
-// request's lifecycle — asked for, scheduled, placed, failed, cancelled — in
-// the transaction that changes it. Mili's session records what the call desk
-// did on the call — every lookup and question to Hermes with its answer and
-// how long it took, ending the call, how the session ended — through an
-// asynchronous writer (lib/comms/voice-agent/event-writer.ts), because what
-// Mili says next must never wait on a database write.
+// Two sources write to it. Mili's session here records what the call desk did
+// on an inbound call — every lookup with its answer and how long it took,
+// ending the call, how the session ended — through an asynchronous writer
+// (lib/comms/voice-agent/event-writer.ts), because what Mili says next must
+// never wait on a database write. The owner-calls service on Hermes's server
+// (services/owner-calls) writes the owner_call.*, handoff.* and desk events
+// of the calls it places to the owner; Admin → Agent calls reads them.
 //
 // What was said is the transcript's job; this is what was *done*. Details are
 // bounded so one runaway answer cannot bloat a row.
@@ -119,11 +119,7 @@ export async function recordVoiceAgentEvents(
   }
   if (input.events.length === 0) return 0;
   const call = await db.call.findUnique({
-    select: {
-      id: true,
-      ownerCall: { select: { id: true } },
-      providerCallId: true,
-    },
+    select: { id: true, providerCallId: true },
     where: { id: input.callId },
   });
   if (!call || call.providerCallId !== input.providerCallId) return 0;
@@ -134,7 +130,6 @@ export async function recordVoiceAgentEvents(
       detail: boundedDetail(event.detail),
       kind: event.kind,
       occurredAt: event.at,
-      ownerCallId: call.ownerCall?.id ?? null,
     })),
   });
   return events.length;

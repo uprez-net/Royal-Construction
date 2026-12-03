@@ -348,7 +348,6 @@ test("the transcript is one line per turn, capped", () => {
     "Mili: Hi there\nCaller: Hello",
   );
   assert.equal(formatVoiceAgentTranscript([]), null);
-  // Sized for a 15-minute owner call, not just a 270 s inbound one.
   const long = formatVoiceAgentTranscript([
     {
       speaker: "caller",

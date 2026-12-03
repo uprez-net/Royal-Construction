@@ -28,6 +28,8 @@ const SERVICE_DIR = path
   )
   .replaceAll("\\", "/");
 const WORKFLOW = ".github/workflows/whatsapp-bridge.yml";
+// Outside the service, but its concern: the shared server deploy script.
+const ALSO = [".github/hermes-server"];
 
 const prettier = await import(
   pathToFileURL(path.resolve(SERVICE_DIR, "node_modules/prettier/index.mjs"))
@@ -85,6 +87,7 @@ try {
     "--",
     SERVICE_DIR,
     WORKFLOW,
+    ...ALSO,
   ])
     .split("\0")
     .filter(Boolean);

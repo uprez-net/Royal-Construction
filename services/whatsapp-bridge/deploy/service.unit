@@ -1,0 +1,27 @@
+# Royal's WhatsApp bridge, as a systemd user service of the deploy user (no
+# Docker). Written by .github/hermes-server/deploy.sh; edit this file in the
+# repo, not on the server.
+[Unit]
+Description=Royal WhatsApp bridge (project groups)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@@ROOT@@/current
+Environment=NODE_ENV=production
+EnvironmentFile=@@ROOT@@/shared/.env
+# Set on the command line, not with Environment=: a variable in the
+# EnvironmentFile beats Environment=, and Caddy, the deploy's health check and
+# the kept data directory expect exactly these whatever shared/.env says.
+ExecStart=/usr/bin/env HOST=127.0.0.1 PORT=@@PORT@@ DATA_DIR=@@ROOT@@/shared/data @@NODE@@ --enable-source-maps dist/index.js
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

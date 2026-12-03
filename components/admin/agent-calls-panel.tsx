@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { toast } from "sonner";
 import {
   AlertTriangle,
   Bot,
@@ -10,7 +9,6 @@ import {
   ChevronRight,
   Loader2,
   RefreshCw,
-  X,
 } from "lucide-react";
 
 import { PageHeader } from "@/components/common/page-header";
@@ -19,11 +17,7 @@ import { CallRecordings } from "@/components/leads/comms/call-recordings";
 import { callDuration } from "@/components/leads/comms/call-display";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import {
-  cancelAgentCall,
-  fetchAgentCall,
-  fetchAgentCalls,
-} from "@/lib/leads/comms-service";
+import { fetchAgentCall, fetchAgentCalls } from "@/lib/leads/comms-service";
 import type {
   AgentCallEventDto,
   OwnerCallDetailDto,
@@ -34,7 +28,9 @@ import type {
 import { formatSydneyStamp } from "@/lib/leads/whatsapp-format";
 
 // Admin → Agent calls: the calls Mili makes to the owner because Hermes asked.
-// What is still to ring (soonest first, with Cancel), then the most recent,
+// Read-only: the owner-calls service on Hermes's server (services/owner-calls)
+// schedules, rings and cancels them, and writes what is shown here.
+// What is still to ring (soonest first), then the most recent,
 // each opening onto its briefing, its transcript and recording, and every
 // event: when it was scheduled and placed, each lookup and question Mili
 // passed to Hermes with its answer, and how the call ended. Each call that
@@ -349,24 +345,9 @@ function AgentCallRow({
   version: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
   const status = statusOf(call);
   const handoff = call.handoff ? HANDOFF[call.handoff.status] : null;
   const leg = call.call;
-
-  async function cancel() {
-    if (busy) return;
-    setBusy(true);
-    try {
-      await cancelAgentCall(call.id);
-      toast.success("Call cancelled.");
-      onChanged();
-    } catch (cancelError) {
-      toast.error(message(cancelError, "Could not cancel the call."));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <li className="border-b border-border/60 py-3 last:border-0">
@@ -411,23 +392,6 @@ function AgentCallRow({
           <StatusPill tone={handoff.tone}>{handoff.label}</StatusPill>
         ) : null}
         <StatusPill tone={status.tone}>{status.label}</StatusPill>
-        {call.status === "SCHEDULED" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="text-destructive hover:text-destructive"
-            disabled={busy}
-            onClick={() => void cancel()}
-          >
-            {busy ? (
-              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <X className="size-3.5" aria-hidden="true" />
-            )}
-            Cancel
-          </Button>
-        ) : null}
       </div>
       {open ? (
         <div className="mt-3 pl-7">

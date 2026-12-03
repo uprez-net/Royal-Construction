@@ -86,3 +86,6 @@ services/*/data/
 services/*/.env
 services/*/.env.*
 !services/*/.env.example
+
+# Local DB dumps and server config backups (contain secrets). Never commit.
+/backup/

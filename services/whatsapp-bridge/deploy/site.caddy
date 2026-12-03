@@ -1,0 +1,10 @@
+# Royal's WhatsApp bridge over HTTPS. Written by .github/hermes-server/deploy.sh
+# into /etc/caddy/sites/.
+@@DOMAIN@@ {
+	log {
+		output file /var/log/caddy/whatsapp-bridge.log
+		format console
+	}
+	encode gzip
+	reverse_proxy 127.0.0.1:@@PORT@@
+}

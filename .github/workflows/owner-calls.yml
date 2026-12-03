@@ -1,0 +1,238 @@
+# The owner-calls service (services/owner-calls): its own checks, apart from
+# the Next.js app's Quality Checks, and its deploy to the Hermes server.
+#
+# Runs only when the service, this file, the shared server deploy script or
+# the app's Prisma schema (the service's schema is a subset of it) changed,
+# and then only when the change is more than formatting
+# (scripts/ci-changes.mjs).
+#
+# Deploy: a push to main, once Verify and Image pass, builds the release and
+# runs .github/hermes-server/deploy.sh on the Hermes server over SSH. That is
+# the only way this service reaches the server. Secrets (environment
+# `hermes-server`): HERMES_SSH_HOST, HERMES_SSH_USER, HERMES_SSH_KEY,
+# HERMES_SSH_KNOWN_HOSTS. The service's own settings are in shared/.env on the
+# server, never in GitHub.
+
+name: Owner Calls
+
+on:
+  push:
+    branches: [main, staging]
+    paths:
+      - "services/owner-calls/**"
+      - ".github/workflows/owner-calls.yml"
+      - ".github/hermes-server/**"
+      - "prisma/schema.prisma"
+  pull_request:
+    branches: [main, staging]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "services/owner-calls/**"
+      - ".github/workflows/owner-calls.yml"
+      - ".github/hermes-server/**"
+      - "prisma/schema.prisma"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Run every check (and, on main, deploy) even if nothing substantive changed
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  SERVICE_DIR: services/owner-calls
+
+jobs:
+  changes:
+    name: Decide
+    runs-on: ubuntu-latest
+    outputs:
+      substantive: ${{ steps.decide.outputs.substantive }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: services/owner-calls/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: services/owner-calls/pnpm-lock.yaml
+      - name: Install the service's dependencies (for Prettier)
+        working-directory: ${{ env.SERVICE_DIR }}
+        run: pnpm install --frozen-lockfile --prefer-offline --ignore-scripts
+      - name: Is this more than formatting?
+        id: decide
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "substantive=true" >> "$GITHUB_OUTPUT"
+            echo "reason=forced" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node "$SERVICE_DIR/scripts/ci-changes.mjs"
+
+  verify:
+    name: Verify
+    needs: changes
+    if: needs.changes.outputs.substantive == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/owner-calls
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: services/owner-calls/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: services/owner-calls/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --prefer-offline
+      - name: Schema matches the app's
+        run: pnpm check:schema
+      - name: Formatting
+        run: pnpm format:check
+      - name: Lint
+        run: pnpm lint
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Tests
+        run: pnpm test
+      - name: Build
+        run: pnpm build
+      - name: Server scripts parse
+        working-directory: .
+        run: |
+          bash -n .github/hermes-server/deploy.sh
+          bash -n services/owner-calls/deploy/post-install.sh
+          python3 -m py_compile services/owner-calls/skill/royal-owner-calls/scripts/owner_calls.py
+
+  image:
+    name: Image
+    needs: [changes, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      # Builds the image to prove the Dockerfile works, and pushes nothing.
+      # The Hermes server runs the service without Docker.
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.SERVICE_DIR }}
+          push: false
+          cache-from: type=gha,scope=owner-calls
+          cache-to: type=gha,mode=max,scope=owner-calls
+
+  deploy:
+    name: Deploy to the Hermes server
+    needs: [changes, verify, image]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: hermes-server
+    # One deploy at a time on the server, whichever service it is.
+    concurrency:
+      group: hermes-server-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: services/owner-calls/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: services/owner-calls/pnpm-lock.yaml
+      - name: Build the release
+        working-directory: ${{ env.SERVICE_DIR }}
+        run: |
+          pnpm install --frozen-lockfile --prefer-offline
+          pnpm build
+          tar -czf "$RUNNER_TEMP/release.tgz" \
+            dist package.json pnpm-lock.yaml prisma prisma.config.ts \
+            assets deploy skill .env.example
+      - name: Settings (the hermes-server environment)
+        # The service's shared/.env, rebuilt on every deploy from this
+        # environment: credentials as secrets, the rest as variables.
+        # deploy.sh installs it (mode 600). HOST, PORT and the data folder
+        # are the unit's own and never come from here.
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TELNYX_API_KEY: ${{ secrets.TELNYX_API_KEY }}
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          OWNER_CALLS_STREAM_SECRET: ${{ secrets.OWNER_CALLS_STREAM_SECRET }}
+          OWNER_CALLS_API_TOKEN: ${{ secrets.OWNER_CALLS_API_TOKEN }}
+          HERMES_API_KEY: ${{ secrets.HERMES_API_KEY }}
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          PUBLIC_ORIGIN: ${{ vars.PUBLIC_ORIGIN }}
+          TELNYX_CONNECTION_ID: ${{ vars.TELNYX_CONNECTION_ID }}
+          TELNYX_PUBLIC_KEY: ${{ vars.TELNYX_PUBLIC_KEY }}
+          TELNYX_FROM_NUMBER: ${{ vars.TELNYX_FROM_NUMBER }}
+          HERMES_API_URL: ${{ vars.HERMES_API_URL }}
+          APP_ENV: ${{ vars.APP_ENV }}
+          OWNER_CALLS_VOICE: ${{ vars.OWNER_CALLS_VOICE }}
+          OWNER_CALLS_BLOCKED_NUMBERS: ${{ vars.OWNER_CALLS_BLOCKED_NUMBERS }}
+        run: |
+          required="DATABASE_URL PUBLIC_ORIGIN TELNYX_API_KEY TELNYX_CONNECTION_ID TELNYX_PUBLIC_KEY TELNYX_FROM_NUMBER AI_GATEWAY_API_KEY OWNER_CALLS_STREAM_SECRET OWNER_CALLS_API_TOKEN HERMES_API_KEY BLOB_READ_WRITE_TOKEN"
+          optional="HERMES_API_URL SENTRY_DSN APP_ENV OWNER_CALLS_VOICE OWNER_CALLS_BLOCKED_NUMBERS"
+          umask 077
+          out="$RUNNER_TEMP/service.env"
+          : > "$out"
+          missing=""
+          for name in $required $optional; do
+            value="${!name:-}"
+            if [ -z "$value" ]; then
+              case " $required " in *" $name "*) missing="$missing $name" ;; esac
+              continue
+            fi
+            case "$value" in
+              *$'\n'* | *$'\r'*) echo "::error::$name holds a line break; store it on one line."; exit 1 ;;
+            esac
+            printf '%s=%s\n' "$name" "$value" >> "$out"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set in the hermes-server environment:$missing (see services/owner-calls/.env.example)."
+            exit 1
+          fi
+          echo "$(wc -l < "$out") settings ready"
+      - name: SSH access
+        env:
+          HERMES_SSH_KEY: ${{ secrets.HERMES_SSH_KEY }}
+          HERMES_SSH_KNOWN_HOSTS: ${{ secrets.HERMES_SSH_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$HERMES_SSH_KEY" > ~/.ssh/hermes
+          chmod 600 ~/.ssh/hermes
+          printf '%s\n' "$HERMES_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Deploy
+        env:
+          HOST: ${{ secrets.HERMES_SSH_HOST }}
+          USER_NAME: ${{ secrets.HERMES_SSH_USER }}
+        run: |
+          ssh_opts=(-i ~/.ssh/hermes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30)
+          incoming="services/.incoming/owner-calls-$GITHUB_SHA"
+          ssh "${ssh_opts[@]}" "$USER_NAME@$HOST" "umask 077; mkdir -p ~/$incoming"
+          scp "${ssh_opts[@]}" "$RUNNER_TEMP/release.tgz" "$RUNNER_TEMP/service.env" \
+            .github/hermes-server/deploy.sh "$USER_NAME@$HOST:~/$incoming/"
+          ssh "${ssh_opts[@]}" "$USER_NAME@$HOST" \
+            "set -e; trap 'rm -rf ~/$incoming' EXIT; bash ~/$incoming/deploy.sh ~/$incoming/release.tgz $GITHUB_SHA ~/$incoming/service.env"
+      - name: Forget the key and the settings
+        if: always()
+        run: rm -f ~/.ssh/hermes "$RUNNER_TEMP/service.env"
