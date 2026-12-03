@@ -99,15 +99,12 @@ assert.equal(isOfferBuildStepEditable("job-setup", "sent"), false);
 assert.equal(isOfferBuildStepEditable("offer-document", "offer_sent"), false);
 assert.equal(isOfferBuildStepEditable("offer-document", "agreed"), false);
 
-// ── Create revision used to be offered everywhere except contract_signed and
-//    project, so the button stayed live from a signed Tender through the
-//    Contract, where createOfferRevision refuses it, and on superseded history.
-//    It must match the server's locked statuses exactly. ──
+// ── Create revision is refused only once the Contract is signed, on a project,
+//    and on superseded history. A signed Tender and a Contract that is drafted,
+//    out for signature or declined can be revised, because a client whose
+//    lender will not approve the quoted amount needs the price changed. The
+//    server (createOfferRevision) asks this same rule. ──
 const REVISION_REFUSED: ReadonlySet<OfferWorkspaceStatus> = new Set([
-  "tender_signed",
-  "contract_draft",
-  "contract_sent",
-  "contract_declined",
   "contract_signed",
   "project",
   "superseded",

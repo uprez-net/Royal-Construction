@@ -53,14 +53,14 @@ const BLOCKED: Record<OfferStatus, string | null> = {
   TENDER_DECLINED:
     "The customer declined the tender. Create a revision to start again.",
   TENDER_SIGNED:
-    "The tender is signed. The contract is the next document, not the offer.",
+    "The tender is signed. The contract is the next document, not the offer. To change the price, create a revision.",
 
   CONTRACT_DRAFT:
-    "This offer is at the contract stage. Changes now need a contract variation.",
+    "This offer is at the contract stage. To change it, create a revision.",
   CONTRACT_SENT:
-    "The contract is out for signature. Changes now need a contract variation.",
+    "The contract is out for signature. To change it, create a revision.",
   CONTRACT_DECLINED:
-    "The customer declined the contract. That is handled on the contract, not by re-sending the offer.",
+    "The customer declined the contract. Create a revision to start again.",
   CONTRACT_SIGNED:
     "The contract is signed. Changes now need a contract variation.",
   PROJECT:

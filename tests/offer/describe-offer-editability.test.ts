@@ -46,8 +46,8 @@ test("every status after the negotiation window is locked for scope", () => {
   }
 });
 
-test("a signed offer cannot be edited or revised, and the reason does not suggest a revision", () => {
-  for (const status of ["tender_signed", "contract_signed"] as const) {
+test("a signed contract cannot be edited or revised, and the reason does not suggest a revision", () => {
+  for (const status of ["contract_signed", "project"] as const) {
     const out = describeOfferEditability(status);
     assert.equal(out.canEditScopeAndDocument, false, status);
     assert.equal(out.canCreateRevision, false, status);
@@ -60,6 +60,20 @@ test("a locked offer that can be revised says to create a revision", () => {
   const out = describeOfferEditability("tender_sent");
   assert.equal(out.canCreateRevision, true);
   assert.match(out.lockedReason ?? "", /create a revision before editing/);
+});
+
+test("a signed tender or a contract not yet signed can take a revision", () => {
+  for (const status of [
+    "tender_signed",
+    "contract_draft",
+    "contract_sent",
+    "contract_declined",
+  ] as const) {
+    const out = describeOfferEditability(status);
+    assert.equal(out.canEditScopeAndDocument, false, status);
+    assert.equal(out.canCreateRevision, true, status);
+    assert.match(out.lockedReason ?? "", /create a revision before editing/);
+  }
 });
 
 test("an acceptance-signed offer is locked but can take a revision", () => {

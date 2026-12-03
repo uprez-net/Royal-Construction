@@ -88,8 +88,8 @@ Opening the offer workspace for a Lead **resumes the active Offer**. A **pending
 _Avoid_: Always new revision, editing a signed Tender in place, freezing the customer-facing document the moment the Offer is sent
 
 **Offer revision** (decided):
-Creating a new Offer for the same Lead starts a new revision during **negotiation and Tender drafting** — while status is before **tender_signed**. Prior Offers become **superseded**. **New revision** may fork from pending, sent, rejected, or pre-sign Tender states. **After tender_signed**, the Offer is **locked**; scope or price changes use **Variations** on the **Project** (or formal contract amendment off-system). Revisions preserve audit history.
-_Avoid_: Overwriting the same Offer record in place, new Offer revision after Tender signed
+Creating a new Offer for the same Lead starts a new revision — any time before **contract_signed**. Prior Offers become **superseded**. **New revision** may fork from pending, sent, rejected, any Tender state (including **tender_signed**), and a Contract that is drafted, out for signature or declined: a client whose lender will not approve the quoted amount needs the price changed even after the Tender is signed. Any live envelope is voided first, and the new revision starts again at the Offer step as **pending**. **After contract_signed**, the Offer is **locked**; scope or price changes use **Variations** on the **Project** (or formal contract amendment off-system). Revisions preserve audit history.
+_Avoid_: Overwriting the same Offer record in place, new Offer revision after the Contract is signed
 
 **Offer reference** (decided):
 One **single base reference** per Offer family on a Lead (e.g. `RC-Q-2026-001`). **New revision** appends a revision suffix (e.g. `RC-Q-2026-001-R2`). The same reference appears on the internal cost schedule, Offer document, Tender, Contract, and list UI. No separate RC-T numbering.
