@@ -1,0 +1,29 @@
+# Royal owner calls, as a systemd user service of the deploy user (no Docker).
+# Written by .github/hermes-server/deploy.sh; edit this file in the repo, not
+# on the server.
+[Unit]
+Description=Royal owner calls (Mili rings the owner for Agent Factory)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@@ROOT@@/current
+Environment=NODE_ENV=production
+EnvironmentFile=@@ROOT@@/shared/.env
+# Set on the command line, not with Environment=: a variable in the
+# EnvironmentFile beats Environment=, and Caddy and the deploy's health check
+# expect exactly this host and port whatever shared/.env says.
+ExecStart=/usr/bin/env HOST=127.0.0.1 PORT=@@PORT@@ RELEASE=@@SHA@@ @@NODE@@ --enable-source-maps dist/index.js
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+# A call in progress is let finish before a restart (Mili's ceiling is 15
+# minutes; the service waits up to 16).
+TimeoutStopSec=1020
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -206,14 +206,20 @@ const SWEEP_BATCH = 100;
  * recording stored before transcription existed) must never crowd out a
  * recording still waiting to be copied off the carrier, which is the
  * Privacy Act work. Up to 200 ids, oldest first within each, no repeats.
+ *
+ * Never an owner call's: those are on Hermes's Telnyx account, and the
+ * owner-calls service (services/owner-calls) copies and transcribes them
+ * itself. The app's carrier credentials could not fetch them.
  */
 export async function recordingsNeedingWork(db: DomainDb): Promise<string[]> {
+  const notOwnerCall = { call: { ownerCall: { is: null } } };
   const [copying, transcribing] = await Promise.all([
     db.callRecording.findMany({
       orderBy: { createdAt: "asc" },
       select: { id: true },
       take: SWEEP_BATCH,
       where: {
+        ...notOwnerCall,
         OR: [
           { status: CallRecordingStatus.PENDING },
           { providerDeletedAt: null, status: CallRecordingStatus.STORED },
@@ -225,6 +231,7 @@ export async function recordingsNeedingWork(db: DomainDb): Promise<string[]> {
       select: { id: true },
       take: SWEEP_BATCH,
       where: {
+        ...notOwnerCall,
         status: CallRecordingStatus.STORED,
         transcriptStatus: CallTranscriptStatus.PENDING,
       },

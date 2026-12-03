@@ -226,9 +226,17 @@ test("the transcript backlog cannot crowd out recordings still on the carrier", 
     "each kind of work has its own limit",
   );
   assert.deepEqual(queries[1].where, {
+    call: { ownerCall: { is: null } },
     status: "STORED",
     transcriptStatus: "PENDING",
   });
+  // An owner call's recording is on Hermes's Telnyx account: the owner-calls
+  // service copies and transcribes it, never the app's sweep.
+  for (const query of queries) {
+    assert.deepEqual((query.where as { call?: unknown }).call, {
+      ownerCall: { is: null },
+    });
+  }
 });
 
 test("a recording another run has claimed is not sent to the model again", async () => {

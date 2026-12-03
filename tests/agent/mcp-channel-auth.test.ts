@@ -7,7 +7,6 @@ import {
   MCP_METADATA_PATH,
   MCP_ROUTE,
   MCP_SCOPES,
-  HERMES_SECRET_HEADER,
   type McpAuthDependencies,
   clerkIssuerFromPublishableKey,
   createMcpUserAuth,
@@ -123,30 +122,19 @@ test("the rollout flag closes the endpoint before any credential is read", async
   assert.equal(reads, 0, "the disabled endpoint still called Clerk");
 });
 
-test("Hermes's secret marks the session as Hermes; a wrong or missing one is just an ordinary caller", async () => {
-  // The mark is what offers the owner-call tools (agent/tools/owner_calls.ts).
-  // It adds to a signed-in office user and never replaces the Clerk check.
-  const secret = "h".repeat(40);
-  const auth = createMcpUserAuth(deps({ hermesSecret: () => secret }));
-  const withHeader = (value: string | null) =>
-    new Request("https://royal.test/eve/v1/mcp", {
-      headers: value ? { [HERMES_SECRET_HEADER]: value } : {},
-    });
-  const hermes = await Promise.resolve(auth(withHeader(secret)));
-  assert.deepEqual(hermes?.attributes, { hermes: "true", role: "ADMIN" });
-  for (const sent of [null, "wrong", `${secret}x`]) {
-    const caller = await Promise.resolve(auth(withHeader(sent)));
-    assert.deepEqual(caller?.attributes, { role: "ADMIN" }, String(sent));
-  }
-  // Secret unset: nobody is Hermes, whatever they send.
-  const unset = createMcpUserAuth(deps({ hermesSecret: () => null }));
-  const anyone = await Promise.resolve(unset(withHeader(secret)));
-  assert.deepEqual(anyone?.attributes, { role: "ADMIN" });
-  // And the secret alone is not a credential: no Clerk user, no session.
-  const noUser = createMcpUserAuth(
-    deps({ clerkUserIdFor: async () => null, hermesSecret: () => secret }),
+test("Hermes is an ordinary office caller: a leftover x-hermes-secret header adds nothing", async () => {
+  // Owner calls moved to their own service on Hermes's server
+  // (services/owner-calls), and with them the Hermes-only tools and the
+  // secret that unlocked them. Hermes's MCP config may still send the header.
+  const auth = createMcpUserAuth(deps());
+  const caller = await Promise.resolve(
+    auth(
+      new Request("https://royal.test/eve/v1/mcp", {
+        headers: { "x-hermes-secret": "h".repeat(40) },
+      }),
+    ),
   );
-  assert.equal(await Promise.resolve(noUser(withHeader(secret))), null);
+  assert.deepEqual(caller?.attributes, { role: "ADMIN" });
 });
 
 test("an accepted caller becomes the application user, not the Clerk subject", async () => {

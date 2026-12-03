@@ -616,8 +616,10 @@ enum OutboxEventKind {
   /// One message the office typed on a tradie's project email thread. Keyed
   /// per attempt, so a double click is one email and a second reply is another.
   TRADIE_THREAD_REPLY_SEND
-  /// Mili ringing the owner line with a briefing Hermes asked for. Keyed on
-  /// Hermes's idempotency key: a retried tool call rings the owner once.
+  /// Retired: Mili ringing the owner line, when the app placed owner calls.
+  /// The owner-calls service (services/owner-calls) places them now, keyed on
+  /// the Call row instead, and enqueues nothing. Kept only because past rows
+  /// carry it; dropping it means a migration that deletes them.
   OWNER_CALL_PLACE
 }
 

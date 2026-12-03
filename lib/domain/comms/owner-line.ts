@@ -8,11 +8,12 @@ import { normaliseLeadPhone } from "../leads/whatsapp/phone";
 import { canSeeTeamPhones } from "./team-phones";
 
 // The owner line: the business owner's own phone, where Mili rings with a
-// briefing that Hermes — the owner's assistant, on its own server — asks for
-// (calls/owner-call.ts). One number, set by an admin under Admin → Phone &
-// SMS. It is the only number a briefing call can ever ring: Hermes names
-// what to say, never who to call, so a leaked Hermes secret can bother the
-// owner but cannot dial anyone else on Royal's account.
+// briefing that Hermes — the owner's assistant, on its own server — asks for.
+// One number, set by an admin under Admin → Phone & SMS. The owner-calls
+// service on Hermes's server (services/owner-calls) places those calls and
+// reads this row; the app only sets it. It is the only number a briefing call
+// can ever ring: Hermes names what to say, never who to call, so a leaked
+// Hermes token can bother the owner but cannot dial anyone else.
 
 const OWNER_LINE_ID = "owner";
 const MAX_NICKNAME_LENGTH = 40;

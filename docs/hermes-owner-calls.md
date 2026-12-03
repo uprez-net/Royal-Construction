@@ -1,77 +1,78 @@
 # Hermes owner calls
 
-Hermes is the business owner's personal assistant. It runs on its own server.
-It can ask Mili, Royal's voice agent, to **ring the owner's own phone and
-brief them by voice**, now or at a scheduled time. If the owner asks
-something the briefing doesn't cover, Mili offers them the choice: **hold**
-(with music) while she asks Hermes, or **a call back** with the details.
-When the call ends, Royal sends Hermes a **post-call handoff** with what the
-owner asked for, and Hermes schedules the callback. Every call is recorded,
-transcribed and logged, and the office sees all of it under
-**Admin → Agent calls**.
+Hermes is the business owner's personal assistant (the `royal-construction`
+profile on its own server; the owner knows it as "Agent Factory"). It can ask
+Mili, Royal's voice agent, to **ring the owner's own phone and brief them by
+voice**, now or at a scheduled time. If the owner asks something the briefing
+doesn't cover, Mili offers them the choice: **hold** (with music) while she
+asks Hermes, or **a call back** with the details. When the call ends, Hermes
+gets a **post-call handoff** with what the owner asked for, and schedules the
+callback. Every call is recorded, transcribed and logged, and the office sees
+all of it under **Admin → Agent calls**.
+
+All of this runs in the **owner-calls service** (`services/owner-calls`), on
+Hermes's server, beside Hermes. It rings from **Hermes's own Telnyx number**,
+not the app's, and writes to Royal's database. The app keeps only two parts:
+the **owner line** (Admin → Phone & SMS, the one number these calls can ring)
+and the **read-only Agent calls page**. How the service is built, configured
+and deployed is in [its README](../services/owner-calls/README.md).
 
 ```
-Hermes ── Eve MCP (/eve/v1/mcp) + X-Hermes-Secret ──▶ schedule_owner_call
-                                                       │ OwnerCall: SCHEDULED
-             now ──────────────────────────────────────┤
-             later: timer (durable sleep, no polling) ─┘
-                                                       ▼ rings the owner line
-      owner answers ──▶ flow.ts: connectAgent (recorded, up to 15 min) ──▶ Mili
-                                                       │ "let me check that"
-         "hold, or a call back?" ──┬── hold: music ── call desk: ask_hermes
-                                   │       ──▶ Hermes /v1/chat/completions
+Hermes ── royal-owner-calls skill ──▶ owner-calls /v1 (loopback, bearer token)
+                                          │ OwnerCall: SCHEDULED
+             now ─────────────────────────┤
+             later: in-process timer ─────┘ (hourly backstop re-arms)
+                                          ▼ Telnyx (Hermes's number) rings the owner line
+      owner answers ──▶ connectAgent (recorded, up to 15 min) ──▶ Mili
+                                          │ "let me check that"
+         "hold, or a call back?" ──┬── hold: music ── desk: ask_hermes
+                                   │       ──▶ Hermes /v1/chat/completions (loopback)
                                    └── call back: hand_to_hermes (noted now)
-      call ends ──▶ OwnerCallHandoff: PENDING ──▶ workflow ──▶ Hermes
+      call ends ──▶ OwnerCallHandoff: PENDING ──▶ delivery job ──▶ Hermes
                                    /v1/chat/completions (the handoff)
-Hermes ── schedule_owner_call(handoff_id) ──▶ the callback; handoff RESOLVED
-Hermes ── get_owner_call ──▶ status, answered?, transcript, recording saved?
+Hermes ── skill: schedule (handoff_id) ──▶ the callback; handoff RESOLVED
+Hermes ── skill: get ──▶ status, answered?, transcript, recording saved?
 ```
 
 ## Setting it up
 
-1. **Owner line.** Under Admin → Phone & SMS → *Owner line*, enter the
-   owner's first name (Mili greets them by it) and their own mobile. It can't
-   be one of the business numbers. These calls can only ever ring this one
-   number: Hermes decides what Mili says, never who she rings.
-2. **Hermes → Royal.** Hermes connects to the operations agent's MCP endpoint
-   (`/eve/v1/mcp`) as any MCP client does, signed in through Clerk as an
-   office user (see [eve-mcp-endpoint.md](./eve-mcp-endpoint.md)). It also
-   sends the `X-Hermes-Secret` header, set to `HERMES_MCP_SECRET` (32+ random
-   characters, `openssl rand -hex 32`, set in both places). That header marks
-   the session as Hermes's, and only such a session is offered the four
-   owner-call tools. Anyone else signed in through the same channel never
-   sees them.
-3. **Royal → Hermes** (optional, for follow-up questions). Set
-   `HERMES_SERVER_MCP_URL` to the base URL of Hermes's API server (no username or
-   password in it) and `HERMES_SERVER_MCP_TOKEN` to that server's API key.
-   Without these, Mili answers from the briefing only and says Hermes will
-   follow up. Plain `http://` to the server's IP is accepted because Hermes
-   has no domain yet, but the key and the owner's questions then travel
-   unencrypted, and the admin comms panel says so. Switch to `https://` once
-   Hermes has a domain.
-4. **Mili** must be on: `COMMS_AGENT_ENABLED`, `COMMS_AGENT_SECRET` and
-   `COMMS_CALLS_ENABLED`. If she's off, a request is refused and the refusal
-   says so.
-5. **Function duration.** Owner calls run for up to 15 minutes, so the
-   voice-agent route sets `maxDuration = 1000`. Anything above 800 s needs
-   Vercel Pro with the extended-duration beta, set per function, as it is
-   here.
+1. **Owner line** (in the app). Under Admin → Phone & SMS → *Owner line*,
+   enter the owner's first name (Mili greets them by it) and their own
+   mobile. It can't be one of the business numbers. These calls can only
+   ever ring this one number: Hermes decides what Mili says, never who she
+   rings.
+2. **The service.** Deployed by CI only (`.github/workflows/owner-calls.yml`).
+   Its settings live in the GitHub environment `hermes-server` (secrets and
+   variables, deployments from `main` only), and every deploy writes them to
+   `~/services/royal-owner-calls/shared/.env` on Hermes's server.
+   `services/owner-calls/.env.example` lists them: the
+   database, Hermes's Telnyx number (a Call Control application whose
+   webhook is `<PUBLIC_ORIGIN>/telnyx/voice`), the AI Gateway key for Mili,
+   the Blob token for recordings, and the two Hermes settings below.
+3. **Hermes → the service.** The deploy installs the `royal-owner-calls`
+   skill into the `royal-construction` profile. Its script calls the
+   service's local API with `OWNER_CALLS_API_TOKEN`; nothing goes through
+   the operations agent's MCP channel any more.
+4. **The service → Hermes** (for questions on the call and handoffs).
+   `HERMES_API_URL` (default `http://127.0.0.1:8642`, the profile's API
+   server on the same machine) and `HERMES_API_KEY` (that profile's
+   `API_SERVER_KEY`). Without the key, Mili answers from the briefing only
+   and says Hermes will follow up, and handoffs wait for Hermes to pull them.
 
-## The tools, on the Eve MCP channel
+## The skill
 
-Hermes sends natural language to `agent_start`, for example "Call Raj at
-9:15 tomorrow to remind him about the Smith St inspection: …". The
-orchestrator calls these tools directly, without delegating:
+Hermes runs `skill/royal-owner-calls/scripts/owner_calls.py`. Each command
+maps to one route of the service's local API, and prints its JSON answer:
 
-| Tool                  | What it does |
-| --------------------- | ------------ |
-| `schedule_owner_call` | Rings now, or at `call_at`. Takes `idempotency_key`, `category`, `subject`, `agenda`, `context`, `reference`, `event_at`, `call_at` and, for a callback, `handoff_id`. The same key never rings twice, and a handoff gets one callback. Use a new `idempotency_key` for every callback, including a replacement for one that didn't reach the owner; reuse a key only to retry the same request. A key already used for a different call is refused. |
-| `get_owner_call`      | Where a call stands: `scheduled`, `placing`, `placed`, `canceled` or `failed` (with `failure_reason`). Once placed, it also gives the call's status, whether the owner answered, how long it ran, the transcript, whether the recording was saved, and its `handoff`. |
-| `cancel_owner_call`   | Cancels a call before it rings. Refused once it has rung. |
-| `list_owner_calls`    | The calls still to ring, then the most recent ones. |
-| `list_owner_call_handoffs` | The post-call handoffs still outstanding, oldest first, including ones Royal could not deliver. Up to 50 a page; pass `cursor` (the `next_cursor` from the page before) for the next. |
-| `get_owner_call_handoff` | One handoff: the call, whether the owner picked up, each request, the transcript, and where it stands. |
-| `resolve_owner_call_handoff` | Marks a handoff dealt with when no callback is needed, with one line saying how. |
+| Command | What it does |
+| --- | --- |
+| `schedule` | Rings now, or at `call_at`. Takes `idempotency_key`, `category`, `subject`, `agenda`, `context`, `reference`, `event_at`, `call_at` and, for a callback, `handoff_id` and `handoff_revision`. The same key never rings twice, and a handoff gets one callback. Use a new `idempotency_key` for every callback, including a replacement for one that didn't reach the owner; reuse a key only to retry the same request. A key already used for a different call is refused. |
+| `get` | Where a call stands: `scheduled`, `placing`, `placed`, `canceled` or `failed` (with `failure_reason`). Once placed, it also gives the call's status, whether the owner answered, how long it ran, the transcript, whether the recording was saved, and its `handoff`. |
+| `cancel` | Cancels a call before it rings. Refused once it has rung. |
+| `list` | The calls still to ring, then the most recent ones. |
+| `handoffs` | The post-call handoffs still outstanding, oldest first, including ones the service could not deliver. Up to 50 a page; pass `--cursor` for the next. |
+| `handoff` | One handoff: the call, whether the owner picked up, each request, the transcript, and where it stands. |
+| `resolve` | Marks a handoff dealt with when no callback is needed, with one line saying how. |
 
 Limits:
 
@@ -82,28 +83,29 @@ Limits:
 - six owner calls an hour, and one at a time
 
 A refusal (no owner line, Mili already on a call, a bad argument) comes back
-as `{ ok: false, refusal }` in the domain's own words. The writes
-(`schedule_owner_call`, `cancel_owner_call`) are audited like every other
-agent write.
+as `{ ok: false, refusal }` in the domain's own words, and the script exits 1.
+Exit 2 means the request may not have arrived: check with `list` or `get`
+before trying again.
 
 ## How a scheduled call rings
 
-A call for later gets a timer: a Vercel Workflow run that sleeps until
-`call_at` and then rings. Nothing runs while it waits, so the database isn't
-read once a minute for calls that are due. This is how it fits together:
+A call for later gets an in-process timer in the service. Nothing polls the
+database while it waits:
 
-- **Starting the timer.** Eve can't start the app's workflows itself, so the
-  agent write's usual effects post (`/api/agent/effects`) starts the timer.
-- **Backstop.** An hourly backstop (`/api/cron/owner-calls`, at :15 beside
-  the approval-expiry cron, so it adds no database wake-ups) re-arms every
-  call due within 70 minutes, in case a start was lost.
+- **Arming.** Scheduling a call arms its timer at once if it is due within
+  70 minutes.
+- **Backstop.** An hourly backstop, which also runs at start-up, arms every
+  call due within the next 70 minutes. A restart or a deploy therefore loses
+  nothing.
 - **No double ring.** Two timers for one call are harmless: the call is
-  claimed `SCHEDULED → PLACING` and rung under its own outbox key, so it
-  rings once. A cancelled call is never claimed.
+  claimed `SCHEDULED → PLACING` and its Call row is keyed on the owner call,
+  so it rings once. A cancelled call is never claimed.
 - **Mili busy.** If Mili is already on a call to the owner, or the hourly
   cap is reached, the timer retries every minute.
 - **Missed.** A call more than **30 minutes late** for any reason is dropped
   as missed rather than rung late.
+- **A deploy mid-call.** The service lets a call in progress finish (up to
+  16 minutes) before it restarts.
 
 ## How the call goes
 
@@ -126,12 +128,12 @@ read once a minute for calls that are due. This is how it fits together:
 
 ## Questions back to Hermes
 
-When the owner asks something the briefing doesn't cover, Royal sends one
+When the owner asks something the briefing doesn't cover, the service sends one
 OpenAI-style chat completion to Hermes's API server, with
-`Authorization: Bearer <HERMES_SERVER_MCP_TOKEN>`:
+`Authorization: Bearer <HERMES_API_KEY>`:
 
 ```
-POST <HERMES_SERVER_MCP_URL>/v1/chat/completions
+POST <HERMES_API_URL>/v1/chat/completions
 {
   "model": "hermes-agent",
   "stream": false,
@@ -143,10 +145,10 @@ POST <HERMES_SERVER_MCP_URL>/v1/chat/completions
 ```
 
 The briefing goes in the system message, marked as data rather than
-instructions, and Hermes is told to answer only, not to act. Royal reads
+instructions, and Hermes is told to answer only, not to act. The service reads
 `choices[0].message.content`. The owner is holding, with music, so Hermes
-should answer quickly, in two or three short sentences of plain text. Royal
-waits up to 45 seconds for the response, and Mili waits 50 seconds at most.
+should answer quickly, in two or three short sentences of plain text. The
+service waits up to 45 seconds for the response, and Mili waits 50 seconds at most.
 These all become "Hermes will call you back with that", with the question
 noted on the handoff:
 
@@ -155,8 +157,8 @@ noted on the handoff:
 - a timeout
 - a non-2xx response
 
-A call can ask up to eight questions. Failures are reported to Sentry as
-`vendor: hermes`.
+A call can ask up to eight questions. Failures are reported to the service's
+Sentry as `vendor: hermes`.
 
 ## Hold, or a call back
 
@@ -168,7 +170,7 @@ only.)
 
 - **Hold.** She says "one moment", and the call desk runs `ask_hermes`. Music
   plays from the moment her words have finished until the answer is back
-  (`lib/comms/voice-agent/session.ts`). Her silence isn't sent while it
+  (`services/owner-calls/src/voice/session.ts`). Her silence isn't sent while it
   plays, and if she speaks, the music queued ahead of her is dropped with
   the carrier's `clear` event. The owner holds for up to 50 seconds. If
   Hermes fails or is slower than that, she tells them Hermes will call back,
@@ -184,15 +186,15 @@ only.)
 The music is 30 seconds of James Scott's *Don't Jazz Me Rag* (1921). It
 comes from a public-domain piano recording on Wikimedia Commons, and the
 piece is out of copyright in Australia as well. It's stored as 8 kHz μ-law
-in `assets/voice-agent/hold-music.ulaw`, and `next.config.ts` ships it with
-the voice-agent route. `lib/comms/voice-agent/hold-music.ts` has the ffmpeg
-line that made it. If it can't be read, the owner holds in silence, and that
+in `services/owner-calls/assets/hold-music.ulaw`;
+`services/owner-calls/src/voice/hold-music.ts` has the ffmpeg line that made
+it. If it can't be read, the owner holds in silence, and that
 is reported.
 
 ## The post-call handoff
 
-When an owner call ends, Royal passes Hermes what it left
-(`lib/domain/comms/calls/owner-call-handoff.ts`):
+When an owner call ends, the service passes Hermes what it left
+(`services/owner-calls/src/domain/owner-call-handoff.ts`):
 
 1. **The call ends.** Mili's report or the carrier's last status, whichever
    lands first, marks the call's `OwnerCallHandoff` `PENDING`. There is one
@@ -200,8 +202,9 @@ When an owner call ends, Royal passes Hermes what it left
    calls get one too, so Hermes knows the briefing wasn't given. A callback
    that rang out unanswered doesn't get its own: the handoff it came from
    is reopened instead. Calls placed before handoffs existed never get one.
-2. **Delivery.** A workflow (`lib/workflow/owner-call-handoff.ts`) sends one
-   chat completion to Hermes's API server. The system message holds Royal's
+2. **Delivery.** A delivery job (`src/jobs/handoff-deliveries.ts`, in place
+   of the app's old workflow) sends one chat completion to Hermes's API
+   server. The system message holds Royal's
    rules and the handoff id. The user message holds the call as data: its
    outcome, when it ended (UTC and Sydney time, so "in 10 minutes" has a
    starting point), each request (with `call_back` and the owner's own
@@ -213,26 +216,26 @@ When an owner call ends, Royal passes Hermes what it left
    The requests are read after the claim, so one noted just before it goes
    in. Hermes may take up to 3 minutes to reply. A 2xx chat completion makes
    it `DELIVERED`, and the reply is kept.
-3. **Hermes deals with it.** For a callback, Hermes calls
-   `schedule_owner_call` with `handoff_id` once it has the answer and the
+3. **Hermes deals with it.** For a callback, Hermes runs the skill's
+   `schedule` with `handoff_id` once it has the answer and the
    call has ended. Until then the handoff is still open and the request is
    refused, with a reply telling Hermes to wait for the handoff. Scheduling
    resolves the handoff in the same transaction, under the handoff's row
    lock. A handoff already resolved without a callback is refused one. Hermes then reads the call
-   back with `get_owner_call`. A second request for the same handoff returns
+   back with `get`. A second request for the same handoff returns
    the first callback, so a handoff Hermes received twice still rings once.
-   If nothing needs a callback, Hermes calls `resolve_owner_call_handoff`.
+   If nothing needs a callback, Hermes runs `resolve`.
    If the request or the timing is unclear, Hermes asks the owner on its own
    channels. Royal never decides a callback time.
 4. **Failures stay outstanding.** A failed delivery is `FAILED`, with the
-   reason, reported as `vendor: hermes`, operation `handoff`. The workflow
-   retries after 1, 5 and 15 minutes. After that, the hourly
-   `/api/cron/owner-calls` backstop retries it, up to 12 tries in all. It
+   reason, reported as `vendor: hermes`, operation `handoff`. The delivery
+   job retries after 1, 5 and 15 minutes. After that, the service's hourly
+   backstop retries it, up to 12 tries in all. It
    also re-starts a run that was lost, and marks a call that ended with
    neither end event recorded, and fails a delivery that was cut off with
-   no tries left. Without `HERMES_SERVER_MCP_URL`, delivery
-   stops at once and the handoff waits for Hermes to pull it with
-   `list_owner_call_handoffs`. A callback that fails to ring (missed, no
+   no tries left. Without `HERMES_API_KEY`, delivery
+   stops at once and the handoff waits for Hermes to pull it with the
+   skill's `handoffs`. A callback that fails to ring (missed, no
    owner line, the carrier refused, or it rang out unanswered) reopens its
    handoff and unlinks it, so Hermes can schedule another. A callback whose
    carrier answer was uncertain may have rung, so it stays linked until
@@ -254,14 +257,14 @@ When an owner call ends, Royal passes Hermes what it left
      marker counts). `needs_owner` or `cannot` fails the handoff at once with
      no automatic retry, since it would only say the same, and it is reported.
      A reply with no marker is judged by the check below.
-   - **The check.** Ten minutes after delivery the workflow looks again. Still
+   - **The check.** Ten minutes after delivery the delivery job looks again. Still
      unresolved, it reopens the handoff once (a new revision saying "you
      replied but did not schedule a callback or resolve it") and delivers it
      again. Ten minutes after that, still unresolved, it is `FAILED`, with no
      automatic retry, and reported. The hourly backstop fails any `DELIVERED`
      handoff 45 minutes old and unresolved, for a run that was lost. Every one
-     of these shows under Admin → Agent calls, and its `console.error` reaches
-     the office inbox.
+     of these shows under Admin → Agent calls, and is reported to the
+     service's Sentry.
    - **A call where the owner said nothing.** An answered call of 45 seconds
      or less with no noted request and no line from anyone but Mili in the
      transcript is closed (`RESOLVED`, "nothing was asked") and Hermes is not
@@ -323,7 +326,7 @@ When an owner call ends, Royal passes Hermes what it left
      reply or mishear one ("10 minutes" came out as "tomorrow" on a real
      call), while the recording's speech-to-text got both right. When both
      exist and differ, Hermes is given both, the recording first, and the
-     workflow waits 45 seconds after hangup before the first send so the
+     delivery job waits 45 seconds after hangup before the first send so the
      recording's transcript has landed.
 
 ### Timing a callback, and what gets spoken
@@ -342,13 +345,13 @@ dates or "inclusive/exclusive" windows.
 
 - **Revision-bound tools (#646).** A handoff reopened as a newer revision while
   Hermes was still working on an older delivery must not be closed by that
-  older turn. Each delivery names its revision, and `schedule_owner_call` (with
-  `handoff_id`) and `resolve_owner_call_handoff` take `handoff_revision`. Royal
-  refuses a stale one ("reopened as revision N, read it again with
-  `get_owner_call_handoff`") instead of closing or scheduling against it. The
+  older turn. Each delivery names its revision, and `schedule` (with
+  `handoff_id`) and `resolve` take `handoff_revision`. The service
+  refuses a stale one ("reopened as revision N, read it again") instead of
+  closing or scheduling against it. The
   resolve write is pinned to the revision, so a reopening between the check and
-  the write also refuses. `resolve_owner_call_handoff` requires it;
-  `schedule_owner_call` requires it when `handoff_id` is given. A callback
+  the write also refuses. `resolve` requires it;
+  `schedule` requires it when `handoff_id` is given. A callback
   already scheduled for the handoff is still returned as before.
 - **Newest request first (#642).** The delivery lists a handoff's requests
   newest first and says that, if they conflict (for example two times for the
@@ -391,18 +394,19 @@ dates or "inclusive/exclusive" windows.
 - **One sender per claim.** The delivery claim also pins the claim id it
   observed, so a stale worker that read an old `DELIVERING` row cannot take over
   a fresh attempt, and the reread before sending must still show our claim. The
-  workflow's check after delivery is for the revision the delivery step actually
+  delivery job's check after delivery is for the revision the delivery step actually
   sent.
 
 ## What the owner hears
 
 The owner never hears the name Hermes. Everything Mili is given to say, and
 everything the call desk compares against what she said, calls the assistant
-"Agent Factory" (`lib/domain/comms/calls/voice-agent-owner-call.ts`;
-`tests/comms/owner-call-spoken-name.test.ts` fails if "Hermes" returns to it).
+"Agent Factory" (`services/owner-calls/src/domain/voice-agent-owner-call.ts`;
+`services/owner-calls/tests/owner-call-spoken-name.test.ts` fails if "Hermes"
+returns to it).
 Tool names (`ask_hermes`, `hand_to_hermes`) stay, since they are never spoken.
 Hermes is told not to write its own name in the subject, agenda or context,
-and so is Eve's `schedule_owner_call` tool description. If the owner gives two
+by the handoff's rules and by the `royal-owner-calls` skill. If the owner gives two
 times ("tomorrow, or in five minutes"), Mili asks which they want.
 
 ## The event log
@@ -419,23 +423,30 @@ Each step is stored as an `AgentCallEvent`:
 
 Events from the call itself are written **off the conversation's path**. The
 session queues them and a writer stores them in batches every two seconds
-(`lib/comms/voice-agent/event-writer.ts`), so a slow database never delays
+(`src/voice/event-writer.ts` in the service), so a slow database never delays
 what Mili says. The last batch lands before the function stops. This applies
-to every call Mili takes, inbound ones included.
+to every call Mili takes: the service's writer files owner-call events, and
+the app's own (`lib/comms/voice-agent/event-writer.ts`) still files inbound
+ones.
 
 ## Where the code is
 
+Everything under `services/owner-calls/` unless it says otherwise.
+
 | Piece | File |
 | --- | --- |
-| Owner line | `lib/domain/comms/owner-line.ts`, `components/admin/owner-line-card.tsx` |
-| Requests, timer claim, cancel | `lib/domain/comms/calls/owner-call.ts` (rings through `placeStaffCall`) |
-| Event log | `lib/domain/comms/calls/agent-events.ts`, `lib/comms/voice-agent/event-writer.ts` |
-| Timer | `lib/workflow/owner-call.ts`, `lib/comms/owner-call-timers.ts`, `app/api/cron/owner-calls/route.ts` |
-| Routing an answered call to Mili | `lib/domain/comms/calls/flow.ts` |
-| What Mili says | `lib/domain/comms/calls/voice-agent-owner-call.ts` |
-| Mili's setup for the call | `lib/comms/voice-agent/caller.ts` |
-| Hermes's tools | `agent/tools/owner_calls.ts`, `agent/lib/owner-calls.ts`, `agent/lib/mcp-auth-policy.ts` |
-| The client to Hermes | `lib/hermes/assistant.ts`, `lib/hermes/config.ts` |
-| Post-call handoff | `lib/domain/comms/calls/owner-call-handoff.ts`, `lib/workflow/owner-call-handoff.ts`, `lib/comms/owner-call-handoffs.ts` |
-| Hold music | `lib/comms/voice-agent/hold-music.ts`, `assets/voice-agent/hold-music.ulaw` |
-| Admin page | `app/(main)/admin/agent-calls/page.tsx`, `components/admin/agent-calls-panel.tsx` |
+| Owner line (app) | `lib/domain/comms/owner-line.ts`, `components/admin/owner-line-card.tsx` |
+| Requests, placing, cancel | `src/domain/owner-call.ts` |
+| The local API for the skill | `src/http/api.ts`, `src/http/hermes-format.ts` |
+| The skill | `skill/royal-owner-calls/` |
+| Event log | `src/domain/agent-events.ts`, `src/voice/event-writer.ts` |
+| Timers and backstop | `src/jobs/owner-call-timers.ts`, `src/jobs/backstop.ts` |
+| Telnyx (Hermes's number) | `src/telnyx/`, `src/http/telnyx-webhook.ts`, `src/domain/call-events.ts` |
+| What Mili says | `src/domain/voice-agent-owner-call.ts` |
+| Mili's setup and session | `src/voice/caller.ts`, `src/voice/session.ts`, `src/voice/desk.ts` |
+| The client to Hermes | `src/hermes/assistant.ts`, `src/hermes/config.ts` |
+| Post-call handoff | `src/domain/owner-call-handoff.ts`, `src/jobs/handoff-deliveries.ts` |
+| Recordings and transcripts | `src/jobs/recordings.ts`, `src/domain/recordings.ts`, `src/recording/` |
+| Hold music | `src/voice/hold-music.ts`, `assets/hold-music.ulaw` |
+| Deploy | `deploy/`, `.github/hermes-server/deploy.sh`, `.github/workflows/owner-calls.yml` |
+| Admin page (app, read-only) | `app/(main)/admin/agent-calls/page.tsx`, `components/admin/agent-calls-panel.tsx`, `lib/domain/comms/calls/owner-call.ts` |

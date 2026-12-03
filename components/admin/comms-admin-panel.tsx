@@ -224,12 +224,7 @@ export function CommsAdminPanel() {
 
       <TeamPhonesCard officeMobile={status.staffForwardNumber} />
 
-      <OwnerLineCard
-        hermesAssistant={status.hermesAssistant}
-        hermesCalls={status.hermesCalls}
-        hermesEndpoint={status.hermesEndpoint}
-        voiceAgent={status.voiceAgent}
-      />
+      <OwnerLineCard />
 
       <UnmatchedTextsSection
         messages={unmatched?.sms ?? []}

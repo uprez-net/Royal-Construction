@@ -5,8 +5,15 @@
 # change is more than formatting: scripts/ci-changes.mjs prints each changed
 # file as Prettier would, before and after, and skips the run when they match.
 #
-# CI does not deploy. Railway builds and deploys the bridge from its Dockerfile
-# on its own; the Image job here only proves that Dockerfile still builds.
+# Deploy: the bridge is moving from Railway to the Hermes server, where it runs
+# without Docker as a systemd user service beside the owner-calls service. A
+# push to main deploys it there (.github/hermes-server/deploy.sh over SSH)
+# only once the repository variable WHATSAPP_BRIDGE_HOST is `hermes`. Until
+# then Railway keeps building it from the Dockerfile, and the Image job only
+# proves that Dockerfile still builds. Never run both: two linked sessions on
+# one number deliver every event twice. Cutting over means scanning a new QR
+# (see the service README). Secrets (environment `hermes-server`):
+# HERMES_SSH_HOST, HERMES_SSH_USER, HERMES_SSH_KEY, HERMES_SSH_KNOWN_HOSTS.
 
 name: WhatsApp Bridge
 
@@ -16,16 +23,18 @@ on:
     paths:
       - "services/whatsapp-bridge/**"
       - ".github/workflows/whatsapp-bridge.yml"
+      - ".github/hermes-server/**"
   pull_request:
     branches: [main, staging]
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "services/whatsapp-bridge/**"
       - ".github/workflows/whatsapp-bridge.yml"
+      - ".github/hermes-server/**"
   workflow_dispatch:
     inputs:
       force:
-        description: Run every check even if nothing substantive changed
+        description: Run every check (and, on main, deploy if enabled) even if nothing substantive changed
         type: boolean
         default: false
 
@@ -111,12 +120,102 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       # Builds the image to prove the Dockerfile works, and pushes nothing.
       - name: Build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ env.SERVICE_DIR }}
           push: false
           cache-from: type=gha,scope=whatsapp-bridge
           cache-to: type=gha,mode=max,scope=whatsapp-bridge
+
+  deploy:
+    name: Deploy to the Hermes server
+    needs: [changes, verify, image]
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      && vars.WHATSAPP_BRIDGE_HOST == 'hermes'
+    runs-on: ubuntu-latest
+    environment: hermes-server
+    # One deploy at a time on the server, whichever service it is.
+    concurrency:
+      group: hermes-server-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: services/whatsapp-bridge/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: services/whatsapp-bridge/pnpm-lock.yaml
+      - name: Build the release
+        working-directory: ${{ env.SERVICE_DIR }}
+        run: |
+          pnpm install --frozen-lockfile --prefer-offline
+          pnpm build
+          tar -czf "$RUNNER_TEMP/release.tgz" \
+            dist package.json pnpm-lock.yaml deploy .env.example
+      - name: Settings (the hermes-server environment)
+        # The service's shared/.env, rebuilt on every deploy from this
+        # environment: credentials as secrets, the rest as variables.
+        # deploy.sh installs it (mode 600). HOST, PORT and the data folder
+        # are the unit's own and never come from here.
+        env:
+          BRIDGE_API_TOKEN: ${{ secrets.BRIDGE_API_TOKEN }}
+          BRIDGE_WEBHOOK_SECRET: ${{ secrets.BRIDGE_WEBHOOK_SECRET }}
+          APP_WEBHOOK_URL: ${{ vars.APP_WEBHOOK_URL }}
+          BRIDGE_DOMAIN: ${{ vars.BRIDGE_DOMAIN }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          MEDIA_RETENTION_DAYS: ${{ vars.MEDIA_RETENTION_DAYS }}
+          MEDIA_MAX_BYTES: ${{ vars.MEDIA_MAX_BYTES }}
+        run: |
+          required="BRIDGE_API_TOKEN BRIDGE_WEBHOOK_SECRET APP_WEBHOOK_URL BRIDGE_DOMAIN"
+          optional="LOG_LEVEL MEDIA_RETENTION_DAYS MEDIA_MAX_BYTES"
+          umask 077
+          out="$RUNNER_TEMP/service.env"
+          : > "$out"
+          missing=""
+          for name in $required $optional; do
+            value="${!name:-}"
+            if [ -z "$value" ]; then
+              case " $required " in *" $name "*) missing="$missing $name" ;; esac
+              continue
+            fi
+            case "$value" in
+              *$'\n'* | *$'\r'*) echo "::error::$name holds a line break; store it on one line."; exit 1 ;;
+            esac
+            printf '%s=%s\n' "$name" "$value" >> "$out"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set in the hermes-server environment:$missing (see services/whatsapp-bridge/.env.example)."
+            exit 1
+          fi
+          echo "$(wc -l < "$out") settings ready"
+      - name: SSH access
+        env:
+          HERMES_SSH_KEY: ${{ secrets.HERMES_SSH_KEY }}
+          HERMES_SSH_KNOWN_HOSTS: ${{ secrets.HERMES_SSH_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$HERMES_SSH_KEY" > ~/.ssh/hermes
+          chmod 600 ~/.ssh/hermes
+          printf '%s\n' "$HERMES_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Deploy
+        env:
+          HOST: ${{ secrets.HERMES_SSH_HOST }}
+          USER_NAME: ${{ secrets.HERMES_SSH_USER }}
+        run: |
+          ssh_opts=(-i ~/.ssh/hermes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30)
+          incoming="services/.incoming/whatsapp-bridge-$GITHUB_SHA"
+          ssh "${ssh_opts[@]}" "$USER_NAME@$HOST" "umask 077; mkdir -p ~/$incoming"
+          scp "${ssh_opts[@]}" "$RUNNER_TEMP/release.tgz" "$RUNNER_TEMP/service.env" \
+            .github/hermes-server/deploy.sh "$USER_NAME@$HOST:~/$incoming/"
+          ssh "${ssh_opts[@]}" "$USER_NAME@$HOST" \
+            "set -e; trap 'rm -rf ~/$incoming' EXIT; bash ~/$incoming/deploy.sh ~/$incoming/release.tgz $GITHUB_SHA ~/$incoming/service.env"
+      - name: Forget the key and the settings
+        if: always()
+        run: rm -f ~/.ssh/hermes "$RUNNER_TEMP/service.env"

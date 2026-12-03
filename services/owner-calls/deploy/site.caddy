@@ -1,0 +1,21 @@
+# Royal owner calls: only Telnyx's two paths are public. The local API Hermes
+# uses (/v1/*) and /healthz stay on loopback. Written by
+# .github/hermes-server/deploy.sh into /etc/caddy/sites/.
+@@DOMAIN@@ {
+	log {
+		output file /var/log/caddy/owner-calls.log
+		format console
+	}
+
+	@telnyx path /telnyx/voice /telnyx/stream
+	handle @telnyx {
+		reverse_proxy 127.0.0.1:@@PORT@@ {
+			# The media stream is a WebSocket held for the whole call.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

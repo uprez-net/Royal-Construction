@@ -18,27 +18,16 @@ import type { OwnerLineDto } from "@/lib/leads/comms-types";
 
 // The owner line: the business owner's own phone, where Mili rings with a
 // briefing Hermes (their personal assistant) asks for — a project brief, a
-// reminder before a meeting, an alert. Hermes says what to tell them, never
-// who to call: this is the only number those calls can ring.
+// reminder before a meeting, an alert. The calls are placed by the
+// owner-calls service on Hermes's server (services/owner-calls), which reads
+// this number from the database: Hermes says what to tell them, never who to
+// call, so this is the only number those calls can ring.
 
 function message(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-export function OwnerLineCard({
-  hermesCalls,
-  hermesAssistant,
-  hermesEndpoint,
-  voiceAgent,
-}: {
-  /** HERMES_MCP_SECRET is set. */
-  hermesCalls: boolean;
-  /** HERMES_SERVER_MCP_URL and HERMES_SERVER_MCP_TOKEN are set. */
-  hermesAssistant: boolean;
-  hermesEndpoint: string | null;
-  /** Mili is switched on and reachable. */
-  voiceAgent: boolean;
-}) {
+export function OwnerLineCard() {
   const [line, setLine] = useState<OwnerLineDto | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -99,8 +88,6 @@ export function OwnerLineCard({
       setBusy(false);
     }
   }
-
-  const ready = Boolean(line) && hermesCalls && voiceAgent;
 
   return (
     <Card>
@@ -228,55 +215,14 @@ export function OwnerLineCard({
           </form>
         ) : null}
 
-        <ul className="space-y-1 text-sm text-muted-foreground">
-          <li>
-            Agent Factory can place calls:{" "}
-            <span className="font-medium text-foreground">
-              {hermesCalls ? "yes" : "no"}
-            </span>
-            {hermesCalls ? null : (
-              <>
-                {" "}
-                (set <code>HERMES_MCP_SECRET</code>)
-              </>
-            )}
-          </li>
-          <li>
-            Mili can check with Agent Factory on the call:{" "}
-            <span className="font-medium text-foreground">
-              {hermesAssistant ? "yes" : "no"}
-            </span>
-            {hermesAssistant ? null : (
-              <>
-                {" "}
-                (set <code>HERMES_SERVER_MCP_URL</code> and{" "}
-                <code>HERMES_SERVER_MCP_TOKEN</code>)
-              </>
-            )}
-          </li>
-          {hermesCalls && hermesEndpoint ? (
-            <li>
-              Agent Factory connects to the operations agent at{" "}
-              <code className="break-all">{hermesEndpoint}</code>, sending{" "}
-              <code>HERMES_MCP_SECRET</code> in the <code>X-Hermes-Secret</code>{" "}
-              header. Its calls are under{" "}
-              <Link className="underline" href="/admin/agent-calls">
-                Agent calls
-              </Link>
-              .
-            </li>
-          ) : null}
-          {line && hermesCalls && !voiceAgent ? (
-            <li className="text-warning-ink">
-              Mili is off, so a call Agent Factory asks for is refused.
-            </li>
-          ) : null}
-          {ready ? (
-            <li className="text-success-ink">
-              Ready: Agent Factory can brief the owner by phone.
-            </li>
-          ) : null}
-        </ul>
+        <p className="text-sm text-muted-foreground">
+          Agent Factory places these calls from its own number, through the
+          owner-calls service on its server. They are listed under{" "}
+          <Link className="underline" href="/admin/agent-calls">
+            Agent calls
+          </Link>
+          .
+        </p>
       </CardContent>
     </Card>
   );

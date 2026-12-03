@@ -24,9 +24,7 @@ export type ExternalService =
   | "geoscape"
   | "clerk"
   // Royal's own WhatsApp bridge (services/whatsapp-bridge), for project groups.
-  | "whatsapp-bridge"
-  // The owner's assistant on its own server, asked from a briefing call.
-  | "hermes";
+  | "whatsapp-bridge";
 
 export interface ExternalFailureContext {
   /**
