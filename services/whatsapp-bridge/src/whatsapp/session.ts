@@ -38,6 +38,7 @@ import {
 } from "./client.js";
 import { bareJid, firstPhone, isGroupJid, phoneFromJid } from "./jid.js";
 import { MediaDownloader } from "./media-downloader.js";
+import { waVersionSource, type WaVersionSource } from "./wa-version.js";
 import { messageSentAt, normaliseContent } from "./normalise.js";
 
 // The one WhatsApp session this bridge holds: Royal's number, linked as a
@@ -150,9 +151,11 @@ export class BaileysSession implements WhatsAppClient {
   >();
   private readonly recent = new Map<string, WAMessage>();
   private readonly log: Logger;
+  private readonly waVersion: WaVersionSource;
 
   constructor(private readonly options: Options) {
     this.log = options.logger.child({ component: "session" });
+    this.waVersion = waVersionSource({ log: this.log });
     this.downloader = new MediaDownloader({
       logger: this.log,
       maxBytes: options.mediaMaxBytes,
@@ -316,11 +319,15 @@ export class BaileysSession implements WhatsAppClient {
     this.setState({ status: "connecting" });
     const blog = baileysLogger(this.options.logger);
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+    // WhatsApp refuses to link a device announcing an outdated web version
+    // (405 before any QR), so announce the current one (./wa-version.ts).
+    const version = await this.waVersion();
     // Logged out, restarted or stopped while the keys were being read.
     if (generation !== this.generation || this.stopping) return;
     this.registered = isLinked(state.creds);
 
     const sock = makeWASocket({
+      ...(version ? { version } : {}),
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, blog),
