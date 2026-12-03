@@ -444,6 +444,8 @@ export type ExternalTradieBill = {
   readonly amountPaid: number;
   readonly issuedDate: Date;
   readonly dueDate: Date | null;
+  /** The day Xero records it as paid in full, once it is. */
+  readonly fullyPaidOnDate?: Date | null;
   readonly xeroUpdatedAt: Date | null;
   /** Who the bill is from, as the Xero contact says. */
   readonly contact: {
@@ -635,6 +637,9 @@ function billFields(bill: ExternalTradieBill) {
     dueDate: bill.dueDate,
     invoiceNumber: invoiceNumberKey(bill.invoiceNumber),
     issuedDate: bill.issuedDate,
+    // Xero owns a mirrored bill's payment: its paid date moves the cash
+    // forecast from due to paid. Kept when a delivery omits it.
+    ...(bill.fullyPaidOnDate ? { paidAt: bill.fullyPaidOnDate } : {}),
     reference: bill.reference,
     status: bill.status,
     subTotal: new Prisma.Decimal(toCents(bill.subTotal)).div(100),

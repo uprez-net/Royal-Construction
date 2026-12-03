@@ -51,15 +51,15 @@ import {
 import type { SydneyDayRangeName } from "@/lib/dates/day-range";
 import type { ProjectDetail } from "@/types/project";
 import {
-  getProjectFinancials,
-  type ProjectFinancials,
-} from "@/lib/domain/projects/financials";
+  getProjectFinanceOverview,
+  type ProjectFinanceOverview,
+} from "@/lib/domain/project-finance/overview";
 import { setMilestonePrice } from "@/lib/domain/projects/milestone-price";
-import type {
-  FinancialActivity,
-  FinancialFigures,
-  FinancialStage,
-} from "@/lib/domain/projects/financial-report";
+import {
+  projectFinancialsData,
+  projectFinancialsSummary,
+  projectFinancialsWarnings,
+} from "@/agent/lib/project-financials-report";
 import { listSiteManagersForDropdown } from "@/lib/domain/identity/site-managers";
 import {
   getProjectRequirements,
@@ -441,102 +441,12 @@ const AUD = new Intl.NumberFormat("en-AU", {
 });
 const dollars = (cents: number) => AUD.format(cents / 100);
 
-/** The figures as an agent reads them: dollars, ex GST, already decided. */
-function financialFigures(figures: FinancialFigures) {
-  return {
-    quotedPrice: dollars(figures.tenderCents),
-    tradieQuoted: dollars(figures.quotedCents),
-    totalInvoiced: dollars(figures.invoicedCents),
-    outcome: figures.outcome,
-    profitToDate:
-      figures.profitCents === null ? null : dollars(figures.profitCents),
-    profitPercent: figures.profitPercent,
-    forecastProfit: dollars(figures.forecastProfitCents),
-    forecastPercent: figures.forecastPercent,
-    invoicedExceedsQuoted: figures.overInvoiced,
-    quoteMissing: figures.quoteMissing,
-  };
-}
-
-function financialActivities(
-  activities: readonly FinancialActivity[],
-  path: readonly string[] = [],
-): Record<string, unknown>[] {
-  return activities.flatMap((activity) => [
-    {
-      activity: [...path, activity.name].join(" › "),
-      milestoneId: activity.id,
-      // The figure set_activity_price edits and expects back: ex GST, before
-      // variations, including any sub-activities.
-      price: activity.priceCents / 100,
-      status: activity.status,
-      ...financialFigures(activity.figures),
-      variationsAdded:
-        activity.variationCents > 0 ? dollars(activity.variationCents) : null,
-      // Typed by the office on the Financials tab in place of what this
-      // activity's own bookings or invoices add up to; null when derived.
-      tradieQuotedEnteredByHand:
-        activity.quotedOverrideCents === null
-          ? null
-          : dollars(activity.quotedOverrideCents),
-      totalInvoicedEnteredByHand:
-        activity.invoicedOverrideCents === null
-          ? null
-          : dollars(activity.invoicedOverrideCents),
-    },
-    ...financialActivities(activity.children, [...path, activity.name]),
-  ]);
-}
-
-/** How a stage is priced: pegged to the contract, or its activities' sum. */
-function stagePricing(stage: FinancialStage) {
-  if (!stage.price) {
-    return {
-      priceSource: "activities",
-      allocatedToActivities: dollars(stage.allocatedCents),
-    };
-  }
-  const unallocated = stage.price.exGstCents - stage.allocatedCents;
-  return {
-    priceSource: "contract",
-    contractShare:
-      stage.price.percentage === null ? null : `${stage.price.percentage}%`,
-    contractClaim: `${dollars(stage.price.claimCents)}${stage.price.gstIncluded ? " inc GST" : ""}`,
-    allocatedToActivities: dollars(stage.allocatedCents),
-    unallocated: unallocated > 0 ? dollars(unallocated) : null,
-    activitiesOverBy: unallocated < 0 ? dollars(-unallocated) : null,
-  };
-}
-
-function signedMoney(cents: number, percent: number | null): string {
-  const word = cents >= 0 ? "profit" : "loss";
-  const share = percent === null ? "" : ` (${Math.abs(percent).toFixed(1)}%)`;
-  return `${word} ${dollars(Math.abs(cents))}${share}`;
-}
-
-/** One sentence the orchestrator can answer "how is job X tracking?" with. */
-function financialSummary(name: string, report: ProjectFinancials): string {
-  const { totals } = report;
-  const toDate =
-    totals.profitCents === null
-      ? "nothing invoiced yet"
-      : `${signedMoney(totals.profitCents, totals.profitPercent)} to date`;
-  const forecast = signedMoney(
-    totals.forecastProfitCents,
-    totals.forecastPercent,
-  );
-  return [
-    `${name}: quoted ${dollars(totals.tenderCents)},`,
-    `tradies quoted ${dollars(totals.quotedCents)},`,
-    `invoiced ${dollars(totals.invoicedCents)} —`,
-    `${toDate}; forecast at completion ${forecast}. All ex GST.`,
-  ].join(" ");
-}
-
 /**
- * The project's profit and loss, activity by activity: the Financials tab's
- * report, read through the same domain query, so the agent and the screen
- * cannot tell the office two different margins. Admin only, as the tab is.
+ * The project's financials: the Financials section's overview -- contract,
+ * committed costs, forecast profit, cash today and its lowest point, bills
+ * waiting for approval, materials and the integrity checks -- read through
+ * the same domain query, so the agent and the screen cannot tell the office
+ * two different numbers. Administrators only, as the section is.
  */
 export async function getAuthorizedProjectFinancials(
   ctx: SessionContext,
@@ -545,9 +455,9 @@ export async function getAuthorizedProjectFinancials(
   const actor = await requireCurrentAgentActor(ctx);
   const project = await assertProjectAccess(actor, input.projectId);
 
-  let report: ProjectFinancials;
+  let overview: ProjectFinanceOverview;
   try {
-    report = await getProjectFinancials(
+    overview = await getProjectFinanceOverview(
       userPrincipal(actor),
       { projectId: input.projectId },
       agentDb,
@@ -558,56 +468,22 @@ export async function getAuthorizedProjectFinancials(
     return failedAction("Project financials are not available", error.message);
   }
 
-  const activities = report.stages.flatMap((stage) =>
-    financialActivities(stage.activities, [stage.stage]),
-  );
-  const needsAttention = activities.filter(
-    (activity) =>
-      activity.outcome === "LOSS"
-      || activity.invoicedExceedsQuoted === true
-      || activity.quoteMissing === true,
-  );
-  const unallocated = report.unallocatedInvoices.length;
-
   return actionEnvelope({
     entityRef: projectReference(project),
     kind: "entity-summary",
-    title: "Project profit and loss",
-    summary: financialSummary(project.name, report),
-    data: {
-      projectId: report.projectId,
-      basis:
-        "Ex GST. quotedPrice is what the client is charged for the activity, chargeable variations included; tradieQuoted is the committed tradie prices; totalInvoiced is what tradies have billed. profitToDate counts only the activities invoiced so far; forecastProfit is quotedPrice less each booking's quote or invoices, whichever is more. A stage's quotedPrice is fixed to its share of the contract (priceSource 'contract') plus its variations; its activities divide that price, and unallocated / activitiesOverBy say how far their prices are from it. An activity's price is its own quoted price before variations — the figure set_activity_price changes.",
-      totals: {
-        ...financialFigures(report.totals),
-        notYetAllocated: dollars(report.totals.unallocatedCents),
-        chargeableVariations: dollars(report.totals.chargeableVariationCents),
-        promotionalVariations: dollars(report.totals.promotionalVariationCents),
-      },
-      stages: report.stages.map((stage) => ({
-        stage: stage.stage,
-        ...financialFigures(stage.figures),
-        ...stagePricing(stage),
-      })),
-      needsAttention,
-      activities,
-      invoicesToAllocate: unallocated,
-    },
-    warnings:
-      unallocated > 0
-        ? [
-            `${unallocated} invoice(s) from Xero are on this project but not matched to a booking; they count in the totals but in no activity.`,
-          ]
-        : [],
+    title: "Project financials",
+    summary: projectFinancialsSummary(overview),
+    data: projectFinancialsData(overview),
+    warnings: projectFinancialsWarnings(overview),
   });
 }
 
 /**
- * Reprice one activity through the same command the Financials tab's inline
- * edit uses: admin only, its parents move with it, a parent cannot go below
- * its sub-activities, a price that moved since it was read is refused, and a
- * repeated save is reported as unchanged. The stage price stays pegged to the
- * contract.
+ * Reprice one activity (its `Milestone.budget`, which a variation on it is
+ * priced against): admin only, its parents move with it, a parent cannot go
+ * below its sub-activities, a price that moved since it was read is refused,
+ * and a repeated save is reported as unchanged. The stage price stays pegged
+ * to the contract.
  */
 export async function setAuthorizedActivityPrice(
   ctx: ToolContext,
@@ -648,7 +524,7 @@ export async function setAuthorizedActivityPrice(
             projectId: outcome.projectId,
           },
           summary: outcome.changed
-            ? `The activity is now priced at ${price} ex GST${parents ? `, and ${parents === 1 ? "its parent" : `its ${parents} parents`} moved by the same amount` : ""}. The stage price is unchanged; get_project_financials shows what is now unallocated.`
+            ? `The activity is now priced at ${price} ex GST${parents ? `, and ${parents === 1 ? "its parent" : `its ${parents} parents`} moved by the same amount` : ""}. The stage price is unchanged.`
             : `The activity was already priced at ${price}; nothing changed.`,
           title: outcome.changed
             ? "Activity price updated"

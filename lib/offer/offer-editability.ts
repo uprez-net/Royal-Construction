@@ -69,16 +69,16 @@ export function offerDocumentStillEditableWhileIssued(
   );
 }
 
-// Statuses a new revision can't be forked from. Once the Tender is signed the
-// job is under contract and a change is a contract variation, and a superseded
-// revision is history. createOfferRevision refuses the first six on the server
-// and never reaches a superseded row (it is no longer the live revision); the
-// workspace asks this so its Create revision button agrees with both.
+// Statuses a new revision can't be forked from. A signed Tender or a Contract
+// that is drafted or out for signature can still be revised: a client whose
+// lender will not approve the quoted amount needs the price changed, and the
+// revision voids any live envelope and starts again at the Offer step. Once the
+// Contract is signed the terms are binding and a change is a contract
+// variation; a project is past that; a superseded revision is history.
+// createOfferRevision asks this same rule on the server (it never reaches a
+// superseded row, which is no longer the live revision), and the workspace asks
+// it for its Create revision button.
 const REVISION_LOCKED_STATUSES: ReadonlySet<OfferWorkspaceStatus> = new Set([
-  "tender_signed",
-  "contract_draft",
-  "contract_sent",
-  "contract_declined",
   "contract_signed",
   "project",
   "superseded",
@@ -104,7 +104,7 @@ export function describeOfferEditability(status: OfferWorkspaceStatus): {
   const canEditScopeAndDocument = isOfferBuildStepEditable("scope", status);
   const canEditPriceInputs = isOfferBuildStepEditable("cost-schedule", status);
   const revisable = canCreateRevision(status);
-  // Only name a remedy that exists. An offer past the tender signature (or
+  // Only name a remedy that exists. An offer with a signed contract (or
   // superseded) can be neither edited nor revised, and "create a revision"
   // there sends the office after a refusal; a sent offer can still have its
   // scope and document edited, with only the price frozen.
@@ -112,7 +112,7 @@ export function describeOfferEditability(status: OfferWorkspaceStatus): {
   if (!canEditScopeAndDocument) {
     lockedReason = revisable
       ? "Issued offer details are locked; create a revision before editing them."
-      : "A revision cannot be created from this offer (it is past the tender signature, or superseded), and its details are locked.";
+      : "A revision cannot be created from this offer (its contract is signed, it has been handed off to a project, or it is superseded), and its details are locked.";
   } else if (!canEditPriceInputs) {
     lockedReason =
       "The price inputs (job setup, cost schedule, pricing) are frozen once an offer is sent; the offer document and scope can still be edited. Create a revision to change the price.";

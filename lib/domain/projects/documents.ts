@@ -64,6 +64,7 @@ const inboxRow = {
     receivedAt: true,
     fromAddress: true,
     tradie: { select: { name: true } },
+    supplier: { select: { name: true } },
     schedule: { select: { milestone: { select: { id: true, name: true } } } },
   },
 } as const;
@@ -170,6 +171,7 @@ export async function readProjectDocumentSources(
             'id', ib.id, 'documentUrl', ib."documentUrl", 'documentName', ib."documentName",
             'receivedAt', ib."receivedAt", 'fromAddress', ib."fromAddress",
             'tradie', (SELECT jsonb_build_object('name', t.name) FROM "Tradie" t WHERE t.id = ib."tradieId"),
+            'supplier', (SELECT jsonb_build_object('name', sp.name) FROM "Supplier" sp WHERE sp.id = ib."supplierId"),
             'schedule', (
               SELECT jsonb_build_object('milestone', (
                 SELECT jsonb_build_object('id', m.id, 'name', m.name) FROM "Milestone" m WHERE m.id = s."milestoneId"
@@ -266,10 +268,16 @@ export function describeProjectDocuments(
       milestoneId: milestone?.id ?? null,
       milestoneName: milestone?.name ?? null,
       source: "tradie-invoice",
-      origin: "Email › Tradie invoice",
+      origin: item.supplier
+        ? "Email › Supplier bill"
+        : "Email › Tradie invoice",
       tags: normalizeFileTags(
-        ["Tradie invoice", "Received by email", "Awaiting confirmation"],
-        [item.tradie.name, milestone?.name],
+        [
+          item.supplier ? "Supplier bill" : "Tradie invoice",
+          "Received by email",
+          "Awaiting confirmation",
+        ],
+        [item.tradie?.name ?? item.supplier?.name, milestone?.name],
         inferFileTags(item.documentName, null),
       ),
       deletable: false,

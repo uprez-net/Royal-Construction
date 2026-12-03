@@ -647,7 +647,7 @@ export async function createAuthorizedOfferRevision(
         : failedAction(
             "Offer revision was not created",
             result.reason === "locked"
-              ? "This offer is locked by a signed document."
+              ? "This offer's contract is signed (or it is already a project), so a change is a contract variation, not a new revision."
               : result.error,
           );
     },

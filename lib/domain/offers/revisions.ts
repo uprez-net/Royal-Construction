@@ -5,6 +5,8 @@ import type { TransactionalDomainDb } from "../db";
 import type { EnvelopeControlPort } from "../ports/envelope-control";
 import { attributionUserId, type DomainPrincipal } from "../principal";
 import { LIVE_ENVELOPE_STATUSES } from "@/lib/docusign/envelope-status";
+import { canCreateRevision } from "@/lib/offer/offer-editability";
+import type { OfferWorkspaceStatus } from "@/lib/offer/workspace-model";
 import { resolveOfferPriceSplit } from "@/lib/offer/offer-contract-value";
 import {
   decideRecallPullBack,
@@ -13,14 +15,11 @@ import {
 } from "@/lib/offer/offer-recall";
 import { voidLiveOfferEnvelopes } from "./envelope-control";
 
-const REVISION_LOCKED_STATUSES: ReadonlySet<OfferStatus> = new Set([
-  OfferStatus.TENDER_SIGNED,
-  OfferStatus.CONTRACT_DRAFT,
-  OfferStatus.CONTRACT_SENT,
-  OfferStatus.CONTRACT_DECLINED,
-  OfferStatus.CONTRACT_SIGNED,
-  OfferStatus.PROJECT,
-]);
+// The workspace's Create revision button asks the same rule, so the two cannot
+// disagree about which statuses can be revised.
+function isRevisionLocked(status: OfferStatus): boolean {
+  return !canCreateRevision(status.toLowerCase() as OfferWorkspaceStatus);
+}
 
 export type CreateOfferRevisionResult =
   | {
@@ -54,7 +53,7 @@ export async function createOfferRevision(
     select: { offerStatus: true },
     where: { id: input.offerId },
   });
-  if (!current || REVISION_LOCKED_STATUSES.has(current.offerStatus)) {
+  if (!current || isRevisionLocked(current.offerStatus)) {
     return { ok: false, reason: "locked" };
   }
 
@@ -82,11 +81,7 @@ export async function createOfferRevision(
     if (locked.length === 0) return null;
 
     const row = await tx.offer.findUnique({ where: { id: input.offerId } });
-    if (
-      !row
-      || !row.isActive
-      || REVISION_LOCKED_STATUSES.has(row.offerStatus)
-    ) {
+    if (!row || !row.isActive || isRevisionLocked(row.offerStatus)) {
       return null;
     }
 

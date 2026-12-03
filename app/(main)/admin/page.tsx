@@ -19,7 +19,7 @@ import AdminHubSkeleton from "./loading";
 
 export const metadata: Metadata = {
   title: "Admin",
-  description: "Ten tools for the office.",
+  description: "Twelve tools for the office.",
 };
 
 const TOOLS: {
@@ -51,6 +51,20 @@ const TOOLS: {
     label: "Trade types",
     description: "Add, rename and archive the trades tradies are listed under.",
     href: "/admin/trade-types",
+  },
+  {
+    id: "suppliers",
+    label: "Suppliers",
+    description:
+      "The merchants materials are ordered from, and the addresses their bills come from.",
+    href: "/admin/suppliers",
+  },
+  {
+    id: "company-finance",
+    label: "Company finance",
+    description:
+      "Monthly overheads shared onto each project, and when GST reaches the ATO (BAS).",
+    href: "/admin/company-finance",
   },
   {
     id: "offer-content",
@@ -163,7 +177,7 @@ async function AdminHub() {
       <PageHeader
         headingLevel="h1"
         title="Admin"
-        description="Ten tools for the office."
+        description="Twelve tools for the office."
       />
       <AdminToolList statuses={statuses} />
     </div>

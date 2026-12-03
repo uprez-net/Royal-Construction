@@ -115,6 +115,7 @@ async function processAttachment(
       graphMessageId: input.graphMessageId,
       invoiceNumber: reading.invoiceNumber,
       issuedDate: reading.issuedDate,
+      lineItems: reading.lineItems,
       mailbox: input.mailbox,
       projectId: placement.projectId,
       receivedAt: new Date(input.receivedAt),

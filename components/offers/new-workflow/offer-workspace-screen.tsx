@@ -793,17 +793,6 @@ export function OfferWorkspaceScreen({
                       lifecycleBusy={lifecycleBusy}
                       executed={revisionExecuted}
                       documentsEditable={documentsStillEditable}
-                      notice={
-                        // Create revision is disabled from the signed Tender on.
-                        // The server's refusal used to be what said why. A
-                        // revision notice of its own is pinned above instead.
-                        !revisionNotice
-                        && !canRevise
-                        && !revisionExecuted
-                        && status !== "superseded"
-                          ? "The Tender is signed, so a change now is a contract variation, not a new offer revision."
-                          : null
-                      }
                       onCreateRevision={onCreateRevision}
                     />
                   ) : null}

@@ -142,6 +142,18 @@ export const notificationTemplates: NotificationTemplateFactory = {
     url: `/projects/${data.projectId}?activeTab=financials`,
   }),
 
+  supplierBillEmailed: (data) => ({
+    title: `Supplier bill by email to approve: ${data.projectName}`,
+    message: `${data.supplierName} emailed ${data.count === 1 ? "a bill" : `${data.count} bills`}. Check what was read and approve ${data.count === 1 ? "it" : "them"} in the project's Bills inbox; nothing counts until approved.`,
+    url: `/projects/${data.projectId}?activeTab=financials&fin=bills`,
+  }),
+
+  supplierBillEmailUnmatched: (data) => ({
+    title: `Supplier bill by email not matched: ${data.supplierName}`,
+    message: `${data.supplierName} emailed a bill ("${data.subject}") that could not be matched to one project: it quoted no order number and the supplier has open orders on more than one job, or none. Record it on the right project's commitment by hand.`,
+    url: `/admin/suppliers`,
+  }),
+
   tradieInvoiceEmailUnmatched: (data) => ({
     title: `Invoice by email not matched: ${data.tradieName}`,
     message: `${data.tradieName} emailed an invoice ("${data.subject}") that could not be matched to one project. Record it by hand on the right project's Financials tab.`,

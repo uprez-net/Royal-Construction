@@ -53,6 +53,8 @@ import { checkLeadPresentWithEmailPhone } from "@/lib/leads/existing-lead";
 import { processInboundLead } from "@/lib/workflow/lead-extraction";
 import { storeOfferReplyAttachments } from "@/lib/workflow/offer-reply-attachments";
 import { processTradieInvoiceEmail } from "@/lib/workflow/tradie-invoice-email";
+import { processSupplierBillEmail } from "@/lib/workflow/supplier-bill-email";
+import { findSupplierBySender } from "@/lib/domain/suppliers/directory";
 import { start } from "workflow/api";
 import { after } from "next/server";
 import { isOwnMailbox, isSenderCopy } from "@/lib/graph/mailbox";
@@ -141,6 +143,59 @@ async function startTradieInvoiceEmail(input: {
       `  Tradie ${input.tradieId}: couldn't start the invoice email workflow`,
       error,
     );
+  }
+}
+
+/**
+ * A supplier's email with attachments may be a bill. As with a tradie's, the
+ * reading is a workflow of its own that queues each bill for the office and
+ * counts nothing itself. Never throws: a failure to enqueue is logged.
+ */
+async function startSupplierBillEmail(input: {
+  message: { id: string; subject?: string | null; receivedDateTime?: string };
+  mailbox: "business" | "admin";
+  from: string;
+  supplierId: string;
+  content: string;
+}) {
+  try {
+    const run = await start(processSupplierBillEmail, [
+      {
+        body: input.content,
+        from: input.from,
+        graphMessageId: input.message.id,
+        mailbox: input.mailbox,
+        receivedAt: input.message.receivedDateTime || new Date().toISOString(),
+        subject: input.message.subject ?? "",
+        supplierId: input.supplierId,
+      },
+    ]);
+    console.log(
+      `  Supplier ${input.supplierId}: bill email workflow started for message ${input.message.id}: run ${run.runId}`,
+    );
+  } catch (error) {
+    console.error(
+      `  Supplier ${input.supplierId}: couldn't start the bill email workflow`,
+      error,
+    );
+  }
+}
+
+/**
+ * The supplier in the directory a message came from. Null when it is nobody's,
+ * or on a lookup failure, which leaves the message to the lead path as before.
+ */
+async function supplierForSender(
+  fromEmail: string,
+): Promise<{ id: string; name: string } | null> {
+  try {
+    return await findSupplierBySender(fromEmail, prisma);
+  } catch (error) {
+    console.error(
+      `Error checking if fromEmail ${fromEmail} is a supplier message:`,
+      error,
+    );
+    return null;
   }
 }
 
@@ -1132,6 +1187,30 @@ async function processNotifications(
               subject: message.subject ?? "",
               tradie,
             });
+            continue;
+          }
+
+          // A supplier in the directory: its bills go to the project's Bills
+          // inbox, and nothing else it sends is a lead. Auto-generated mail is
+          // read too -- a merchant's invoicing system sends exactly that --
+          // and anything that is not an invoice is dropped by the reader.
+          const supplier = message.from
+            ? await supplierForSender(message.from)
+            : null;
+          if (supplier) {
+            if (message.hasAttachments) {
+              await startSupplierBillEmail({
+                content,
+                from: message.from,
+                mailbox,
+                message,
+                supplierId: supplier.id,
+              });
+            } else {
+              console.log(
+                `  Supplier ${supplier.id}: message with no attachments. Skipping.`,
+              );
+            }
             continue;
           }
 

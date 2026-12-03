@@ -315,6 +315,7 @@ export function hideDetailProjectFinancials(
     leadId: null,
     materials: project.materials.map((material) => ({
       ...material,
+      allowanceAmount: material.allowanceAmount === null ? null : HIDDEN_AMOUNT,
       totalCost: HIDDEN_AMOUNT,
       unitCost: HIDDEN_AMOUNT,
     })),

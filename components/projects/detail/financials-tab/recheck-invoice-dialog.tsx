@@ -20,7 +20,7 @@ import { useIdempotencyKeys } from "@/hooks/use-idempotency-key";
 import {
   previewInvoiceRecheckAction,
   sendInvoiceRecheckAction,
-} from "@/lib/data/project-financials";
+} from "@/lib/data/project-finance";
 
 /**
  * Ask a tradie to recheck invoices that come to more than their approved
