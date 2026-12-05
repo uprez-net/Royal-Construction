@@ -231,7 +231,9 @@ function earnedOf(input: CommitmentInput, billedCents: Cents) {
   if (input.earnedOverrideCents !== null) {
     return { basis: "OVERRIDE" as const, cents: input.earnedOverrideCents };
   }
-  if (input.kind === "TRADE") {
+  // A tradie entered by hand has no bookings to finish: like a supplier, the
+  // work is taken as done as it is billed.
+  if (input.kind === "TRADE" && input.source === "BOOKINGS") {
     // The first finished portion of work is worth what was invoiced for it;
     // a finished booking with no invoice yet is worth its agreed price, which
     // is what "work done, bill pending" means. Unfinished work earns nothing

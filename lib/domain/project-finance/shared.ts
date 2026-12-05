@@ -224,5 +224,7 @@ export function commitmentSnapshot(row: CommitmentRow) {
     supplierName: row.supplierName,
     supplyMode: row.supplyMode,
     terms: row.terms,
+    estimatedAmount: row.estimatedAmount,
+    milestoneId: row.milestoneId,
   };
 }

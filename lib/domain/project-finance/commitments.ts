@@ -19,13 +19,20 @@ import {
   DomainValidationError,
 } from "../errors";
 import { attributionUserId, type DomainPrincipal } from "../principal";
-import { toCents } from "../tradies/billing-rules";
+import { isCommittedBooking, toCents } from "../tradies/billing-rules";
+import {
+  activityAcceptsTrade,
+  bookingTrade,
+  sameTrade,
+  tradeList,
+  tradieTradeLabel,
+} from "../tradies/request-rules";
 import {
   assertTradieInvoiceDocument,
   type TradieInvoiceDocument,
 } from "../tradies/invoice-document";
 import { recordFinancialAudit } from "./audit";
-import { approvedExCents } from "./commitment-rules";
+import { approvedExCents, proportion } from "./commitment-rules";
 import {
   assertCommitmentVersion,
   commitmentRow,
@@ -43,9 +50,16 @@ import {
 // (SEC-02), checks the version the caller read (DATA-04), and writes its audit
 // row in the same transaction (SEC-03).
 //
-// A trade package's base is its bookings' quotes and is never typed here:
-// changing what a tradie is paid is a change with a reason and an approval,
-// not an edit to a number.
+// A booked trade package's base is its bookings' quotes and is never typed
+// here: changing what a tradie is paid is a change with a reason and an
+// approval, not an edit to a number. A tradie the office engaged without a
+// booking in the app is entered by hand (`createTradieCommitment`) and priced
+// by the quote typed with it, like a supplier order.
+//
+// Every commitment can carry an estimate: what the offer's cost schedule
+// expected it to cost. Typed, it is stored; untyped, the overview reads it
+// from the budgets the cost schedule gave the activities it is on. It is a
+// reference figure only and never moves the agreed amount, a bill or a date.
 
 export type CommitmentRef = {
   readonly projectId: string;
@@ -80,7 +94,14 @@ export type CreateCommitmentInput = {
   readonly terms?: string | null;
   /** When the whole amount is expected to be paid, if known. */
   readonly expectedPaymentDay?: string | null;
+  /** Ex GST: the cost schedule's estimate, if one is typed. */
+  readonly estimatedCents?: number | null;
 };
+
+function estimateAmount(cents: number | null | undefined) {
+  if (cents === null || cents === undefined) return null;
+  return decimal(requireCents(cents, "estimatedAmount", { allowZero: true }));
+}
 
 /**
  * Enter a supplier order or a project cost by hand, until the in-app supplier
@@ -117,6 +138,7 @@ export async function createCommitment(
   const expected = input.expectedPaymentDay
     ? dayDate(input.expectedPaymentDay, "expectedPaymentDay")
     : null;
+  const estimatedAmount = estimateAmount(input.estimatedCents);
 
   const created = await db.projectCommitment.create({
     data: {
@@ -124,6 +146,7 @@ export async function createCommitment(
       baseTax: baseTaxCents === null ? null : decimal(baseTaxCents),
       createdById: attributionUserId(principal),
       description,
+      estimatedAmount,
       kind: input.kind,
       projectId: input.projectId,
       source: CommitmentSource.MANUAL,
@@ -168,7 +191,12 @@ export type UpdateCommitmentInput = CommitmentRef & {
   readonly supplierEmail?: string | null;
   readonly supplyMode?: SupplyMode | null;
   readonly terms?: string | null;
-  /** A new base: a manual amount, or the HBCF premium. Never a trade's. */
+  /**
+   * Ex GST: the cost schedule's estimate typed in. Null goes back to reading
+   * it from the activities' budgets; undefined leaves it as it is.
+   */
+  readonly estimatedCents?: number | null;
+  /** A new base: a manual amount, the HBCF premium, or a hand-entered tradie's quote. Never a booked trade's. */
   readonly base?: {
     readonly cents: number;
     readonly taxCents: number | null;
@@ -212,6 +240,9 @@ export async function updateCommitment(
     data.supplyMode = input.supplyMode;
   }
   if (input.terms !== undefined) data.terms = input.terms?.trim() || null;
+  if (input.estimatedCents !== undefined) {
+    data.estimatedAmount = estimateAmount(input.estimatedCents);
+  }
   if (input.base) {
     if (row.source === CommitmentSource.BOOKINGS) {
       throw new DomainValidationError(
@@ -261,6 +292,222 @@ export async function updateCommitment(
     db,
   );
   return { commitmentKey: keyOf(row), projectId: input.projectId };
+}
+
+// ---------------------------------------------------------------------------
+// A tradie entered by hand
+// ---------------------------------------------------------------------------
+
+export type CreateTradieCommitmentInput = {
+  readonly projectId: string;
+  /** The activity the tradie is engaged for. */
+  readonly milestoneId: string;
+  readonly trade: string;
+  readonly tradieId: string;
+  /** Ex GST: the cost schedule's estimate, if one is given. */
+  readonly estimatedCents: number | null;
+  /** Ex GST: what the tradie quoted. */
+  readonly quotedCents: number;
+  /** The GST the quote states; null when it states none. */
+  readonly quotedTaxCents: number | null;
+  /** Inc GST: everything paid to the tradie for this so far. */
+  readonly paidCents: number;
+  /** The day of the last payment; required once anything is paid. */
+  readonly lastPaidDay: string | null;
+};
+
+/** What the office calls the bill that carries payments entered with a tradie. */
+export const PAID_TO_DATE_BILL = "Paid to date";
+
+/**
+ * Add a tradie the office has engaged on an activity, with their quote and
+ * what has been paid to them so far, as a trade commitment. For a tradie the
+ * office deals with outside the app's bookings: one who is booked here
+ * already has their package from the booking, and is refused, so the same
+ * work is never counted twice.
+ *
+ * What was paid so far is recorded as one bill, paid in full on the last
+ * payment day, through the same bill and payment rules every other bill
+ * follows -- so the paid figure, the cash flow and the payment history all
+ * read it from one place, and it is corrected the way any payment is.
+ */
+export async function createTradieCommitment(
+  principal: DomainPrincipal,
+  input: CreateTradieCommitmentInput,
+  db: DomainDb,
+): Promise<CommitmentOutcome> {
+  await authorizeProjectFinancials(principal, input.projectId, db);
+  const quotedCents = requireCents(input.quotedCents, "quotedAmount");
+  const quotedTaxCents =
+    input.quotedTaxCents === null
+      ? null
+      : requireTax(input.quotedTaxCents, quotedCents, "quotedTax");
+  const estimatedAmount = estimateAmount(input.estimatedCents);
+  const paidCents = requireCents(input.paidCents, "amountPaid", {
+    allowZero: true,
+  });
+  const lastPaidDay = input.lastPaidDay?.trim() || null;
+  if (paidCents > 0 && !lastPaidDay) {
+    throw new DomainValidationError(
+      "Enter the day of the last payment.",
+      "lastPaidDate",
+    );
+  }
+  if (paidCents === 0 && lastPaidDay) {
+    throw new DomainValidationError(
+      "Enter the amount paid, or clear the last payment date.",
+      "amountPaid",
+    );
+  }
+  if (lastPaidDay) dayDate(lastPaidDay, "lastPaidDate");
+
+  // One add at a time on a project: a double-clicked Add waits here for the
+  // first to commit, then finds it as a duplicate below.
+  await db.$executeRaw`SELECT 1 FROM "Project" WHERE "id" = ${input.projectId} FOR UPDATE`;
+
+  const activity = await db.milestone.findFirst({
+    select: {
+      id: true,
+      name: true,
+      requiredTradeTypes: { select: { label: true } },
+    },
+    where: { id: input.milestoneId, projectId: input.projectId },
+  });
+  if (!activity) {
+    throw new DomainNotFoundError("That activity is not on this project.");
+  }
+  const tradie = await db.tradie.findUnique({
+    select: {
+      archivedAt: true,
+      id: true,
+      name: true,
+      trade: true,
+      trades: true,
+    },
+    where: { id: input.tradieId },
+  });
+  if (!tradie) throw new DomainNotFoundError("That tradie is not listed.");
+  if (tradie.archivedAt) {
+    throw new DomainValidationError(
+      `${tradie.name} was removed from the tradie list.`,
+      "tradieId",
+    );
+  }
+  const trade = tradieTradeLabel(tradie, input.trade);
+  if (!trade) {
+    throw new DomainValidationError(
+      `${tradie.name} is not listed under ${input.trade.trim()}.`,
+      "tradieId",
+    );
+  }
+  if (!activityAcceptsTrade(activity.requiredTradeTypes, trade)) {
+    throw new DomainValidationError(
+      `${activity.name} needs ${tradeList(activity.requiredTradeTypes)}, not ${trade}.`,
+      "trade",
+    );
+  }
+
+  const bookings = await db.tradieSchedule.findMany({
+    select: { status: true, trade: true, tradie: { select: { trade: true } } },
+    where: { projectId: input.projectId, tradieId: tradie.id },
+  });
+  if (
+    bookings.some(
+      (b) => isCommittedBooking(b.status) && sameTrade(bookingTrade(b), trade),
+    )
+  ) {
+    throw new DomainValidationError(
+      `${tradie.name} is already booked for ${trade} on this project, so their package is in the commitments from the booking. Add a change to it instead.`,
+      "tradieId",
+    );
+  }
+  const twin = await db.projectCommitment.findFirst({
+    select: { id: true },
+    where: {
+      cancelledAt: null,
+      kind: CommitmentKind.TRADE,
+      milestoneId: activity.id,
+      projectId: input.projectId,
+      source: CommitmentSource.MANUAL,
+      trade: { equals: trade, mode: "insensitive" },
+      tradieId: tradie.id,
+    },
+  });
+  if (twin) {
+    throw new DomainValidationError(
+      `${tradie.name} is already a commitment for ${trade} on ${activity.name}.`,
+      "tradieId",
+    );
+  }
+
+  const created = await db.projectCommitment.create({
+    data: {
+      baseAmount: decimal(quotedCents),
+      baseTax: quotedTaxCents === null ? null : decimal(quotedTaxCents),
+      createdById: attributionUserId(principal),
+      description: `${trade} · ${activity.name}`,
+      estimatedAmount,
+      kind: CommitmentKind.TRADE,
+      milestoneId: activity.id,
+      projectId: input.projectId,
+      source: CommitmentSource.MANUAL,
+      trade,
+      tradieId: tradie.id,
+    },
+  });
+  await recordFinancialAudit(
+    principal,
+    {
+      action: "commitment.created",
+      after: {
+        ...commitmentSnapshot(created),
+        amountPaid: decimal(paidCents),
+        lastPaidDay,
+        tradieId: tradie.id,
+        trade,
+      },
+      projectId: input.projectId,
+      recordId: created.id,
+      recordType: "COMMITMENT",
+    },
+    db,
+  );
+
+  if (paidCents > 0 && lastPaidDay) {
+    // Split as the quote does: a quote stating GST was paid with GST in the
+    // same proportion; one stating none was paid as it stands.
+    const paidTaxCents =
+      quotedTaxCents !== null && quotedCents + quotedTaxCents > 0
+        ? proportion(quotedTaxCents, paidCents, quotedCents + quotedTaxCents)
+        : 0;
+    const { billId } = await recordCommitmentBill(
+      principal,
+      {
+        confirmOverrun: true,
+        dueDay: null,
+        invoiceNumber: PAID_TO_DATE_BILL,
+        issuedDay: lastPaidDay,
+        key: created.id,
+        notes: `Payments to ${tradie.name} up to ${lastPaidDay}, entered with the commitment.`,
+        projectId: input.projectId,
+        subTotalCents: paidCents - paidTaxCents,
+        taxCents: paidTaxCents,
+      },
+      db,
+    );
+    await recordBillPayment(
+      principal,
+      {
+        amountPaidCents: paidCents,
+        bill: { id: billId, type: "COMMITMENT_BILL" },
+        expectedPaidCents: 0,
+        paidDay: lastPaidDay,
+        projectId: input.projectId,
+      },
+      db,
+    );
+  }
+  return { commitmentKey: created.id, projectId: input.projectId };
 }
 
 /** Withdraw a commitment typed in by mistake. Not one with a bill on it. */
@@ -853,7 +1100,12 @@ export async function recordCommitmentBill(
       })
     : null;
   const row = await commitmentRow(principal, input, db, { create: true });
-  if (row.kind === CommitmentKind.TRADE) {
+  // A booked tradie's bill goes on the booking, so the bookings and the Xero
+  // sync see it. A tradie entered by hand has no booking: theirs goes here.
+  if (
+    row.kind === CommitmentKind.TRADE
+    && row.source !== CommitmentSource.MANUAL
+  ) {
     throw new DomainValidationError(
       "A tradie's bill is recorded against their booking, from the Bills inbox or the package.",
       "commitment",

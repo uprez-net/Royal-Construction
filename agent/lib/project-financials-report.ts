@@ -105,7 +105,7 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
     projectId: overview.projectId,
     asOf: overview.asOf,
     basis:
-      "Contract, committed and profit figures are ex GST. Cash figures are inc GST where the source states its tax, and say so when it does not; no flat 10% is assumed. contract is the stage claims (the raised claim's amount once it exists, otherwise the contract's schedule) plus approved variations. committed is what every trade package, supplier order and project cost agrees to, approved changes included. forecastCost is, per cost, the larger of agreed and billed; forecastProfit is contract less forecastCost. Bills still in the inbox count nowhere until approved, and a part of a bill the office withheld counts nowhere until released. Company overheads are an allocation of the company's monthly figure by contract value, reported separately and never in cash today; a BAS line (status ALLOCATED) is GST to or from the ATO on its due date, shown only once Finance has set the BAS rule. A stage's client payment is forecast on the completion of its last required activity, then on its claim's due date once the claim is raised.",
+      "Contract, committed and profit figures are ex GST. Cash figures are inc GST where the source states its tax, and say so when it does not; no flat 10% is assumed. contract is the stage claims (the raised claim's amount once it exists, otherwise the contract's schedule) plus approved variations. committed is what every trade package, supplier order and project cost agrees to, approved changes included. forecastCost is, per cost, the larger of agreed and billed; forecastProfit is contract less forecastCost. Bills still in the inbox count nowhere until approved, and a part of a bill the office withheld counts nowhere until released. Company overheads are an allocation of the company's monthly figure by contract value, reported separately and never in cash today; a BAS line (status ALLOCATED) is GST to or from the ATO on its due date, shown only once Finance has set the BAS rule. A stage's client payment is expected on the office's credit schedule, counted from the day the customer was onboarded (deposit on onboarding, Slab 2 months later, Frame 2 months after Slab, Lock-up 1 month after Frame, Interior fit-out 2 months after Lock-up, Final 1 month after Interior fit-out), then on its claim's due date once the claim is raised. Money credited is recorded by hand per stage with its amount and day; a credit with a day still to come is expected, not received. A cost's estimate is what the offer's cost schedule gave it: typed against it, or read from its activities' budgets.",
     contract: {
       exGst: dollars(kpis.contract.exCents),
       incGst: maybeDollars(kpis.contract.incCents),
@@ -128,6 +128,8 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
         forecastCompletion: stage.forecast.complete
           ? null
           : stage.forecast.forecastCompletion,
+        expectedCredit: stage.expected.day,
+        expectedCreditRule: stage.expected.rule,
         claim: stage.claim
           ? {
               invoiceNumber: stage.claim.invoiceNumber,
@@ -139,6 +141,15 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
             }
           : null,
         receivedIncGst: dollars(stage.receivedCents),
+        creditsExpectedIncGst:
+          stage.upcomingCents > 0 ? dollars(stage.upcomingCents) : null,
+        credits: stage.receipts
+          .filter((r) => !r.superseded)
+          .map((r) => ({
+            day: r.day,
+            incGst: dollars(r.amountCents),
+            expected: r.upcoming,
+          })),
       })),
     },
     committed: {
@@ -195,9 +206,11 @@ export function projectFinancialsData(overview: ProjectFinanceOverview) {
       kind: c.kind,
       party: c.tradieName ?? c.supplierName,
       trade: c.trade,
+      estimatedExGst: c.estimate ? dollars(c.estimate.cents) : null,
       agreedExGst: c.baseKnown ? dollars(c.figures.agreedCents) : null,
       billedExGst: dollars(c.figures.billedCents),
       paidIncGst: dollars(c.figures.paidCents),
+      lastPaid: c.lastPaidDay,
       leftToBillExGst: dollars(c.figures.leftToBillCents),
       earnedExGst: dollars(c.figures.earnedCents),
       forecastCostExGst: dollars(c.figures.forecastCostCents),

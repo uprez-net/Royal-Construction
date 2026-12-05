@@ -84,3 +84,17 @@ export function nextPeriodStart(
 export function periodEnd(start: DayKey, period: FinancialPeriod): DayKey {
   return addDays(nextPeriodStart(start, period), -1);
 }
+
+/**
+ * The same day `months` calendar months later, held to the last day of a
+ * shorter month: 31 January plus one month is 28 (or 29) February.
+ */
+export function addMonths(day: DayKey, months: number): DayKey {
+  const [year, month, date] = day.split("-").map(Number);
+  const first = new Date(Date.UTC(year, month - 1 + months, 1));
+  const lastOfMonth = new Date(
+    Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  first.setUTCDate(Math.min(date, lastOfMonth));
+  return key(first);
+}

@@ -55,6 +55,9 @@ const commitment = (
   over: Partial<FinanceCommitment> = {},
 ): FinanceCommitment => ({
   activities: ["Frame"],
+  estimate: null,
+  lastPaidDay: null,
+  milestoneId: null,
   order: null,
   supplierId: null,
   allocations: [],
@@ -171,11 +174,13 @@ function overview(
     commitments: [commitment()],
     contract: {
       gstIncluded: true,
+      onboardedDay: "2026-09-05",
       readable: true,
       stages: [
         {
           claim: null,
           exCents: 5_000_000,
+          expected: { day: "2027-01-05", rule: "2 months after Slab" },
           forecast: {
             activityCount: 3,
             assumed: false,
@@ -193,6 +198,7 @@ function overview(
           receivedCents: 0,
           stage: ProjectStage.Frame,
           taxCents: 500_000,
+          upcomingCents: 0,
         },
       ],
       variations: [],
@@ -249,6 +255,8 @@ function overview(
     siteAddress: null,
     supplierOrders: [],
     suppliers: [],
+    tradeTypes: [],
+    tradies: [],
     projectId: "p-1",
     projectName: "Ridge Street Build",
     settings: {

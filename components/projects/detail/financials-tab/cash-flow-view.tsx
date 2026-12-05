@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/table-styles";
 import {
   recordClientReceiptAction,
+  updateClientReceiptAction,
   updateFinancialSettingsAction,
   voidClientReceiptAction,
 } from "@/lib/data/project-finance";
@@ -54,6 +55,7 @@ import {
   TextField,
 } from "./finance-dialogs";
 import {
+  centsInput,
   compactCents,
   formatCents,
   formatDay,
@@ -681,29 +683,39 @@ function Legend() {
 
 // ---- the six claim stages --------------------------------------------------------
 
-function stageStatus(stage: FinanceStage): {
+function stageStatus(
+  stage: FinanceStage,
+  asOf: string,
+): {
   label: string;
   tone: "success" | "info" | "warning" | "neutral" | "danger";
 } {
   const total = (stage.exCents ?? 0) + (stage.taxCents ?? 0);
   if (stage.receivedCents > 0 && stage.receivedCents >= total)
-    return { label: "Received", tone: "success" };
-  if (stage.receivedCents > 0) return { label: "Part received", tone: "info" };
+    return { label: "Credited", tone: "success" };
+  if (stage.receivedCents > 0) return { label: "Part credited", tone: "info" };
+  if (stage.upcomingCents > 0) return { label: "Credit due", tone: "info" };
   if (stage.claim) return { label: "Claimed", tone: "info" };
-  if (stage.forecast.complete)
-    return { label: "Complete, to claim", tone: "warning" };
-  return { label: "In progress", tone: "neutral" };
+  if (stage.expected.day < asOf)
+    return { label: "Expected, not credited", tone: "danger" };
+  return { label: "Expected", tone: "neutral" };
 }
+
+type ReceiptTarget = {
+  readonly stage: FinanceStage;
+  /** The credit being corrected; null to record a new one. */
+  readonly receipt: FinanceStage["receipts"][number] | null;
+};
 
 function ClaimSchedule() {
   const { overview, run, projectId } = useFinance();
-  const [receiptFor, setReceiptFor] = useState<FinanceStage | null>(null);
+  const [receiptFor, setReceiptFor] = useState<ReceiptTarget | null>(null);
   const [voiding, setVoiding] = useState<string | null>(null);
 
   return (
     <SectionCard
-      title="Client claims"
-      description="The six stage payments. Amounts come from the uploaded contract; expected dates from each stage's activities in the build sequence (calendar days, in order)."
+      title="Client claims · cash in"
+      description={`The six stage payments. Amounts come from the uploaded contract. Each is expected on the credit schedule from onboarding (${formatDay(overview.contract.onboardedDay)}): the deposit on onboarding, Slab 2 months later, Frame 2 months after Slab, Lock-up 1 month after Frame, Interior fit-out 2 months after Lock-up, Final 1 month after Interior fit-out. What was actually credited, and when, is entered against each stage.`}
       flush
     >
       {!overview.contract.readable ? (
@@ -713,16 +725,16 @@ function ClaimSchedule() {
         </p>
       ) : null}
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[720px] border-collapse">
+        <table className="w-full min-w-[880px] border-collapse">
           <thead className={TABLE_HEAD_ROW_CLASS}>
             <tr>
               {[
                 "Stage",
                 "Amount",
+                "Expected credit",
                 "Activities",
-                "Complete",
                 "Claim",
-                "Received",
+                "Credited",
                 "Status",
                 "",
               ].map((h) => (
@@ -731,7 +743,7 @@ function ClaimSchedule() {
                   scope="col"
                   className={cn(
                     TABLE_HEAD_CELL_CLASS,
-                    h === "Amount" || h === "Received" ? "text-right" : "",
+                    h === "Amount" || h === "Credited" ? "text-right" : "",
                   )}
                 >
                   {h}
@@ -741,8 +753,11 @@ function ClaimSchedule() {
           </thead>
           <tbody>
             {overview.contract.stages.map((stage) => {
-              const status = stageStatus(stage);
+              const status = stageStatus(stage, overview.asOf);
               const live = stage.receipts.filter((r) => !r.superseded);
+              const paidInXero = Boolean(
+                stage.claim && stage.claim.paidCents > 0,
+              );
               return (
                 <tr key={stage.stage} className={TABLE_ROW_CLASS}>
                   <th
@@ -770,24 +785,23 @@ function ClaimSchedule() {
                       ex GST
                     </span>
                   </td>
+                  <td className={cn(TABLE_CELL_CLASS, "font-mono")}>
+                    {formatDay(stage.expected.day)}
+                    <span className="block font-sans text-[11px] text-muted-foreground">
+                      {stage.expected.rule}
+                    </span>
+                  </td>
                   <td className={TABLE_CELL_CLASS}>
                     {stage.forecast.requiredCount === 0
                       ? "None"
                       : `${stage.forecast.doneCount} of ${stage.forecast.requiredCount} done`}
-                  </td>
-                  <td className={cn(TABLE_CELL_CLASS, "font-mono")}>
-                    {stage.forecast.completedOn ? (
-                      <>Done {formatDay(stage.forecast.completedOn)}</>
-                    ) : (
-                      <>
-                        Exp. {formatDay(stage.forecast.forecastCompletion)}
-                        {stage.forecast.assumed ? (
-                          <span className="block font-sans text-[11px] text-muted-foreground">
-                            no activities: assumed
-                          </span>
-                        ) : null}
-                      </>
-                    )}
+                    <span className="block font-mono text-[11px] text-muted-foreground">
+                      {stage.forecast.completedOn
+                        ? `Done ${formatDay(stage.forecast.completedOn)}`
+                        : stage.forecast.requiredCount === 0
+                          ? ""
+                          : `Exp. ${formatDay(stage.forecast.forecastCompletion)}`}
+                    </span>
                   </td>
                   <td className={cn(TABLE_CELL_CLASS, "font-mono")}>
                     {stage.claim ? (
@@ -815,16 +829,29 @@ function ClaimSchedule() {
                       : "—"}
                     {stage.claim?.paidDay ? (
                       <span className="block text-[11px] text-muted-foreground">
-                        {formatDay(stage.claim.paidDay)}
+                        {formatDay(stage.claim.paidDay)} · Xero
                       </span>
                     ) : null}
                     {live.map((receipt) => (
                       <span
                         key={receipt.id}
-                        className="block text-[11px] text-muted-foreground"
+                        className={cn(
+                          "block text-[11px]",
+                          receipt.upcoming
+                            ? "text-info-ink"
+                            : "text-muted-foreground",
+                        )}
                       >
                         {formatCents(receipt.amountCents)} on{" "}
-                        {formatDay(receipt.day)} (by hand){" "}
+                        {formatDay(receipt.day)}
+                        {receipt.upcoming ? " (due)" : ""}{" "}
+                        <button
+                          type="button"
+                          className="font-sans text-royal-gold-ink-text underline-offset-2 hover:underline"
+                          onClick={() => setReceiptFor({ receipt, stage })}
+                        >
+                          Edit
+                        </button>{" "}
                         <button
                           type="button"
                           className="font-sans text-destructive-ink underline-offset-2 hover:underline"
@@ -836,7 +863,7 @@ function ClaimSchedule() {
                     ))}
                     {stage.receipts.some((r) => r.superseded) ? (
                       <span className="block font-sans text-[11px] text-muted-foreground">
-                        Hand receipts superseded by Xero
+                        Hand entries superseded by Xero
                       </span>
                     ) : null}
                   </td>
@@ -844,14 +871,14 @@ function ClaimSchedule() {
                     <StatusPill tone={status.tone}>{status.label}</StatusPill>
                   </td>
                   <td className={TABLE_CELL_CLASS}>
-                    {stage.claim && stage.claim.paidCents > 0 ? null : (
+                    {paidInXero ? null : (
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => setReceiptFor(stage)}
+                        onClick={() => setReceiptFor({ receipt: null, stage })}
                       >
-                        Record receipt
+                        {live.length ? "Add credit" : "Record credit"}
                       </Button>
                     )}
                   </td>
@@ -870,13 +897,13 @@ function ClaimSchedule() {
           .
         </p>
       ) : null}
-      <ReceiptDialog stage={receiptFor} onClose={() => setReceiptFor(null)} />
+      <ReceiptDialog target={receiptFor} onClose={() => setReceiptFor(null)} />
       <ReasonDialog
         open={voiding !== null}
         onOpenChange={(open) => !open && setVoiding(null)}
-        title="Remove a receipt recorded by hand"
-        description="It stops counting as money received. Its history is kept."
-        submitLabel="Remove receipt"
+        title="Remove a credit entered by hand"
+        description="It stops counting as money credited. Its history is kept."
+        submitLabel="Remove credit"
         destructive
         onSubmit={(reason) =>
           run(
@@ -886,7 +913,7 @@ function ClaimSchedule() {
                 reason,
                 receiptId: voiding!,
               }),
-            "Receipt removed.",
+            "Credit removed.",
           )
         }
       />
@@ -895,59 +922,74 @@ function ClaimSchedule() {
 }
 
 function ReceiptDialog({
-  stage,
+  target,
   onClose,
 }: {
-  stage: FinanceStage | null;
+  target: ReceiptTarget | null;
   onClose: () => void;
 }) {
   const { run, projectId, overview } = useFinance();
   const [amount, setAmount] = useState("");
   const [day, setDay] = useState(overview.asOf);
   const [reference, setReference] = useState("");
-  const [shown, setShown] = useState<string | null>(null);
-  if ((stage?.stage ?? null) !== shown) {
-    setShown(stage?.stage ?? null);
-    setAmount("");
-    setDay(overview.asOf);
-    setReference("");
+  const [shown, setShown] = useState<ReceiptTarget | null>(null);
+  if (target !== shown) {
+    setShown(target);
+    setAmount(target?.receipt ? centsInput(target.receipt.amountCents) : "");
+    setDay(target?.receipt?.day ?? overview.asOf);
+    setReference(target?.receipt?.reference ?? "");
   }
   const cents = parseCents(amount);
+  const editing = Boolean(target?.receipt);
+  const upcoming = Boolean(day) && day > overview.asOf;
   return (
     <ActionDialog
-      open={stage !== null}
+      open={target !== null}
       onOpenChange={(open) => !open && onClose()}
-      title={`Record a receipt: ${stage?.label ?? ""}`}
-      description="Money the client actually paid, as it reached the bank, inc GST. Once Xero records this claim's payment, Xero's figure is used instead and this one is shown as superseded, so it is never counted twice."
-      submitLabel="Record receipt"
+      title={`${editing ? "Edit the credit" : "Record a credit"}: ${target?.stage.label ?? ""}`}
+      description={`The amount credited for this stage, inc GST, and the day it was credited. A day still to come is a credit you have been told to expect: it is placed on that day and counts as money in the bank once the day arrives. The expected date on the credit schedule (${target ? formatDay(target.stage.expected.day) : ""}) does not change. Once Xero records this claim's payment, Xero's figure is used instead and this one is shown as superseded, so it is never counted twice.`}
+      submitLabel={editing ? "Save credit" : "Record credit"}
       disabled={cents === null || !day}
       onSubmit={() =>
         run(
           () =>
-            recordClientReceiptAction({
-              amountCents: cents,
-              projectId,
-              receivedDay: day,
-              reference: reference.trim() || null,
-              stage: stage!.stage,
-            }),
-          "Receipt recorded.",
+            target?.receipt
+              ? updateClientReceiptAction({
+                  amountCents: cents,
+                  projectId,
+                  receiptId: target.receipt.id,
+                  receivedDay: day,
+                  reference: reference.trim() || null,
+                })
+              : recordClientReceiptAction({
+                  amountCents: cents,
+                  projectId,
+                  receivedDay: day,
+                  reference: reference.trim() || null,
+                  stage: target!.stage.stage,
+                }),
+          editing ? "Credit saved." : "Credit recorded.",
         )
       }
     >
       <div className="grid gap-4 sm:grid-cols-2">
         <MoneyField
-          label="Amount received (inc GST)"
+          label="Amount credited (inc GST)"
           value={amount}
           onChange={setAmount}
           required
         />
         <TextField
-          label="Received on"
+          label="Credited on"
           type="date"
           value={day}
           onChange={setDay}
           required
+          hint={
+            upcoming
+              ? "A future day: shown as a credit due, not yet received."
+              : "Past or future."
+          }
         />
         <TextField
           label="Reference"
@@ -1021,10 +1063,12 @@ function Basis() {
     <SectionCard title="Basis of these figures">
       <ul className="list-disc space-y-1.5 pl-5 text-xs text-muted-foreground">
         <li>
-          Client cash in is expected when each stage&apos;s last required
-          activity finishes; once the claim is raised, on its due date. No
-          further payment delay is applied until Finance confirms the contract
-          rule.
+          Client cash in is expected on the credit schedule, counted from the
+          day the customer was onboarded: the deposit on onboarding, Slab 2
+          months later, Frame 2 months after Slab, Lock-up 1 month after Frame,
+          Interior fit-out 2 months after Lock-up and Final 1 month after
+          Interior fit-out. Once a claim is raised, on its due date. A credit
+          entered by hand counts on its own day, and only from that day.
         </li>
         <li>
           Trade costs come from the quote captured when the tradie was

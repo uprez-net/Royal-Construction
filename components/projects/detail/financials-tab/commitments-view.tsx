@@ -30,7 +30,10 @@ import type { FinanceCommitment } from "@/lib/domain/project-finance/overview";
 import { cn } from "@/lib/utils";
 
 import { CommitmentDetail } from "./commitment-detail";
-import { CreateCommitmentDialog } from "./commitment-dialogs";
+import {
+  CreateCommitmentDialog,
+  CreateTradieCommitmentDialog,
+} from "./commitment-dialogs";
 import { KIND_LABELS, SUPPLY_MODE_LABELS, useFinance } from "./finance-context";
 import { formatDay, formatDollars } from "./money";
 
@@ -108,6 +111,7 @@ export function CommitmentsView() {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<Sort>("name");
   const [creating, setCreating] = useState(false);
+  const [addingTradie, setAddingTradie] = useState(false);
 
   const visible = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -194,14 +198,24 @@ export function CommitmentsView() {
               <Plus className="size-4" aria-hidden="true" />
               Add supplier order or cost
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              className={TOOLBAR_BUTTON_CLASS}
+              onClick={() => setAddingTradie(true)}
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              Add tradie
+            </Button>
           </ListToolbar>
         }
       >
         {overview.commitments.length === 0 ? (
           <p className="px-5 py-8 text-sm text-muted-foreground">
             Nothing is committed yet. A tradie&apos;s package appears here once
-            their booking is approved with a quote; supplier orders and project
-            costs are added with the button above.
+            their booking is approved with a quote, or once they are added with
+            Add tradie; supplier orders and project costs are added with the
+            button above.
           </p>
         ) : visible.length === 0 ? (
           <p className="px-5 py-8 text-sm text-muted-foreground">
@@ -216,7 +230,7 @@ export function CommitmentsView() {
           </p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1080px] border-collapse">
+            <table className="w-full min-w-[1180px] border-collapse">
               <caption className="sr-only">
                 Commitments, grouped by kind. Amounts ex GST.
               </caption>
@@ -225,6 +239,7 @@ export function CommitmentsView() {
                   {[
                     ["Commitment", ""],
                     ["Supply mode", ""],
+                    ["Estimated", "text-right"],
                     ["Agreed", "text-right"],
                     ["Earned", ""],
                     ["Billed", "text-right"],
@@ -256,7 +271,7 @@ export function CommitmentsView() {
                       <tr className="bg-muted/60">
                         <th
                           scope="rowgroup"
-                          colSpan={9}
+                          colSpan={10}
                           className="px-4 py-1.5 text-left text-[10.5px] font-bold tracking-[0.05em] text-muted-foreground uppercase"
                         >
                           {KIND_LABELS[kind]} · {rows.length} ·{" "}
@@ -313,6 +328,27 @@ export function CommitmentsView() {
                               "text-right font-mono tabular-nums",
                             )}
                           >
+                            {c.estimate ? (
+                              <>
+                                {formatDollars(c.estimate.cents)}
+                                <span className="block font-sans text-[11px] text-muted-foreground">
+                                  {c.estimate.source === "TYPED"
+                                    ? "entered"
+                                    : c.estimate.sharedActivities
+                                      ? "cost schedule, shared"
+                                      : "cost schedule"}
+                                </span>
+                              </>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td
+                            className={cn(
+                              TABLE_CELL_CLASS,
+                              "text-right font-mono tabular-nums",
+                            )}
+                          >
                             {c.baseKnown
                               ? formatDollars(c.figures.agreedCents)
                               : "—"}
@@ -336,6 +372,11 @@ export function CommitmentsView() {
                           >
                             {formatDollars(c.figures.paidCents)}
                             <span className="sr-only"> inc GST</span>
+                            {c.lastPaidDay ? (
+                              <span className="block text-[11px] text-muted-foreground">
+                                last {formatDay(c.lastPaidDay)}
+                              </span>
+                            ) : null}
                           </td>
                           <td
                             className={cn(
@@ -380,7 +421,10 @@ export function CommitmentsView() {
             <p className="px-4 py-2 text-xs text-muted-foreground sm:px-5">
               Amounts ex GST, except Paid, which is what left the bank. Supply
               mode says whether materials are inside a price, so they are not
-              counted twice.
+              counted twice. Estimated is what the offer&apos;s cost schedule
+              gave the work: entered against the commitment, or the budget of
+              the activities it is on, shared evenly where several commitments
+              are on one activity. It never changes what is agreed or paid.
             </p>
           </div>
         )}
@@ -396,6 +440,10 @@ export function CommitmentsView() {
       ) : null}
 
       <CreateCommitmentDialog open={creating} onOpenChange={setCreating} />
+      <CreateTradieCommitmentDialog
+        open={addingTradie}
+        onOpenChange={setAddingTradie}
+      />
     </div>
   );
 }

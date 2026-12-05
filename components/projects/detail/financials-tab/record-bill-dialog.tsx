@@ -63,7 +63,10 @@ export function RecordBillDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { run, projectId, overview } = useFinance();
-  const isTrade = commitment.kind === "TRADE";
+  // A booked tradie's bill goes on a booking; one entered by hand has none,
+  // and its bills are recorded against the commitment like a supplier's.
+  const isTrade =
+    commitment.kind === "TRADE" && commitment.source === "BOOKINGS";
   const [scheduleId, setScheduleId] = useState("");
   const [number, setNumber] = useState("");
   const [issued, setIssued] = useState("");

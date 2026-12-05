@@ -15,6 +15,7 @@ import {
   type CommitmentFigures,
   type CommitmentInput,
 } from "./commitment-rules";
+import type { ExpectedCredit } from "./cash-in-schedule";
 import type { StageForecast } from "./forecast-dates";
 
 // The dated money view. Pure. Every amount that will move -- or has moved --
@@ -119,7 +120,10 @@ export type StageClaimInput = {
   readonly percentage: number | null;
   /** The amount is the contract's own; false is the default NSW schedule. */
   readonly fromContract: boolean;
+  /** The build sequence's progress on the stage: shown, never a cash date. */
   readonly forecast: StageForecast;
+  /** When the office expects the stage's money (cash-in-schedule.ts). */
+  readonly expected: ExpectedCredit;
   readonly claim: {
     readonly id: string;
     readonly invoiceNumber: string | null;
@@ -180,6 +184,25 @@ function undatedPaymentDay(due: DayKey, asOf: DayKey): DayKey {
   return due > asOf ? asOf : due;
 }
 
+const STAGE_NAMES: Record<ProjectStage, string> = {
+  Deposit: "Deposit",
+  Final: "Final claim",
+  Frame: "Frame",
+  Interior_Fit_Out: "Interior fit-out",
+  Lockup: "Lock-up",
+  Slab: "Slab",
+};
+
+/** "2 months after Slab", "on onboarding": how an expected date is counted. */
+export function expectedRule(expected: ExpectedCredit): string {
+  if (expected.after === null) {
+    return expected.months === 0
+      ? "on onboarding"
+      : `${expected.months} month${expected.months === 1 ? "" : "s"} after onboarding`;
+  }
+  return `${expected.months} month${expected.months === 1 ? "" : "s"} after ${STAGE_NAMES[expected.after]}`;
+}
+
 /** Carry an unsettled event dated before today to today. */
 function settleDay(
   day: DayKey,
@@ -225,7 +248,10 @@ export function clientEvents(
       taxCents === null ? null : inc - proportion(exCents, inc, incCents);
 
     // Received: Xero's payment once its claim records one; until then the
-    // receipts typed in by hand. Never both, so nothing is counted twice.
+    // credits typed in by hand. Never both, so nothing is counted twice.
+    // A credit typed with a day still to come is money the office has been
+    // told is on its way: it takes its share off the stage's forecast and
+    // sits on its own day, but it is not money in the bank until that day.
     let receivedInc = 0;
     if (stage.claim && stage.claim.paidCents > 0) {
       receivedInc = stage.claim.paidCents;
@@ -253,19 +279,24 @@ export function clientEvents(
     } else {
       for (const receipt of stage.receipts) {
         receivedInc += receipt.amountCents;
+        const upcoming = receipt.day > asOf;
         events.push({
-          actual: true,
-          assumption: null,
+          actual: !upcoming,
+          assumption: upcoming
+            ? `Credit date entered by hand (${dateLabel(receipt.day)}): not received yet.`
+            : null,
           day: receipt.day,
           direction: "IN",
           exCents: exOf(receipt.amountCents),
           group: "CLIENT",
           id: `receipt:${receipt.id}`,
-          label: `Receipt${receipt.reference ? ` ${receipt.reference}` : ""} · recorded by hand`,
+          label: upcoming
+            ? `Credit due ${dateLabel(receipt.day)}${receipt.reference ? ` · ${receipt.reference}` : ""} · entered by hand`
+            : `Credited${receipt.reference ? ` ${receipt.reference}` : ""} · recorded by hand`,
           originalDay: null,
           rowKey,
           source: source("RECEIPT", receipt.id),
-          status: "RECEIVED",
+          status: upcoming ? "FORECAST" : "RECEIVED",
           taxCents: taxOf(receipt.amountCents),
         });
       }
@@ -291,22 +322,19 @@ export function clientEvents(
         taxCents: taxOf(remainingInc),
       });
     } else {
-      const forecast = stage.forecast;
-      const target = forecast.completedOn ?? forecast.forecastCompletion;
+      // Before its claim is raised, the stage's money is expected on the
+      // office's credit schedule; one already past is carried to today.
+      const target = stage.expected.day;
       const placed = settleDay(target, asOf);
       events.push({
         actual: false,
-        assumption: forecast.complete
-          ? `Stage complete on ${dateLabel(target)}; its claim is not raised yet.`
-          : forecast.assumed
-            ? "No activities in this stage: dated with the stage before it."
-            : `Forecast on the stage's completion (${dateLabel(target)}), from the build sequence.`,
+        assumption: `Expected ${dateLabel(target)} on the credit schedule (${expectedRule(stage.expected)}).`,
         ...placed,
         direction: "IN",
         exCents: exOf(remainingInc),
         group: "CLIENT",
         id: `stage:${stage.stage}`,
-        label: `${stage.label} · ${forecast.complete ? "to claim" : `expected ${dateLabel(target)}`}`,
+        label: `${stage.label} · expected ${dateLabel(target)}`,
         rowKey,
         source: source("STAGE", stage.stage),
         status: "FORECAST",

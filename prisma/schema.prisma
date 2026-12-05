@@ -732,7 +732,7 @@ model ProjectCustomer {
 }
 
 model Milestone {
-  id                     String          @id @default(uuid())
+  id                     String              @id @default(uuid())
   projectId              String
   name                   String
   order                  Int
@@ -741,29 +741,30 @@ model Milestone {
   targetDate             DateTime
   startDate              DateTime?
   actualDate             DateTime?
-  budget                 Decimal         @default(10000) @db.Decimal(12, 2)
-  spend                  Decimal?        @db.Decimal(12, 2)
+  budget                 Decimal             @default(10000) @db.Decimal(12, 2)
+  spend                  Decimal?            @db.Decimal(12, 2)
   /// "Tradie quoted" on the Financials tab, ex GST, typed by the office in
   /// place of what this activity's own bookings add up to. Null: the bookings
   /// decide it. Its sub-activities still add theirs on top.
-  tradieQuotedOverride   Decimal?        @db.Decimal(12, 2)
+  tradieQuotedOverride   Decimal?            @db.Decimal(12, 2)
   /// "Total invoiced" on the Financials tab, ex GST, typed in place of the
   /// invoices against this activity's own bookings. Null: the invoices decide.
-  tradieInvoicedOverride Decimal?        @db.Decimal(12, 2)
-  status                 MilestoneStatus @default(PENDING)
-  isPhotoRequired        Boolean         @default(false)
+  tradieInvoicedOverride Decimal?            @db.Decimal(12, 2)
+  status                 MilestoneStatus     @default(PENDING)
+  isPhotoRequired        Boolean             @default(false)
   parentId               String?
   /// Calendar days the activity is expected to take, copied from the build
   /// sequence. An admin changing the build sequence's duration updates it on
   /// every activity not yet completed (`saveMilestoneTemplate`); a completed
   /// activity keeps the duration it was planned with.
-  estimatedDays          Int             @default(2)
+  estimatedDays          Int                 @default(2)
   /// The build-sequence row this activity was created from. Null for an
   /// activity added by hand on the project, and when the row is removed from
   /// the build sequence -- the activity keeps its own snapshot either way.
   templateId             String?
-  requiredTradeTypes     TradeType[]     @relation("MilestoneRequiredTrades")
+  requiredTradeTypes     TradeType[]         @relation("MilestoneRequiredTrades")
   materials              Material[]
+  commitments            ProjectCommitment[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -5322,6 +5323,14 @@ model ProjectCommitment {
   /// Optional reporting split across activities: [{ milestoneId, amount }].
   /// Never moves the value, a bill or a cash date.
   allocations          Json?
+  /// Ex GST. What the offer's cost schedule expected this to cost, typed (or
+  /// taken from the activity's budget) when the commitment was entered. Null:
+  /// read from the budgets of the activities it is on. Never moves the value,
+  /// a bill or a cash date.
+  estimatedAmount      Decimal?         @db.Decimal(12, 2)
+  /// The activity a trade commitment entered by hand is for. A booked trade
+  /// package takes its activities from its bookings instead.
+  milestoneId          String?
   cancelledAt          DateTime?
   createdById          String?
   version              Int              @default(0)
@@ -5331,6 +5340,7 @@ model ProjectCommitment {
   project         Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
   tradie          Tradie?            @relation(fields: [tradieId], references: [id])
   supplier        Supplier?          @relation(fields: [supplierId], references: [id])
+  milestone       Milestone?         @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
   supplierOrder   SupplierOrder?
   changes         CommitmentChange[]
   plannedPayments PlannedPayment[]
@@ -5341,6 +5351,7 @@ model ProjectCommitment {
   @@index([projectId])
   @@index([tradieId])
   @@index([supplierId])
+  @@index([milestoneId])
 }
 
 /// A change to what a commitment is agreed at. Only APPROVED ones move it.
@@ -5454,12 +5465,12 @@ model ClientReceipt {
   createdAt    DateTime      @default(now())
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
-
-  @@index([projectId])
   // NOTE: one live receipt per project, stage, amount, day and reference is
   // enforced via a partial unique index (ClientReceipt_one_live_receipt,
   // WHERE voidedAt IS NULL, NULLS NOT DISTINCT) in migration
   // 20261202090000_client_receipt_one_live. Prisma cannot express it here.
+
+  @@index([projectId])
 }
 
 /// Every money-related change on a project: who, when, through what, and the

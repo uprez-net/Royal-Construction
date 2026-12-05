@@ -35,6 +35,7 @@ export const createCommitmentSchema = z.object({
   baseCents: cents,
   baseTaxCents: cents.nullable(),
   description: text(200).min(1, "Say what the commitment is for"),
+  estimatedCents: cents.nullable().optional(),
   expectedPaymentDay: optionalDay,
   kind: z.enum(["SUPPLIER", "PROJECT_COST"]),
   projectId,
@@ -54,10 +55,23 @@ export const updateCommitmentSchema = z.object({
     })
     .optional(),
   description: text(200).min(1).optional(),
+  estimatedCents: cents.nullable().optional(),
   supplierEmail: z.email().nullable().optional(),
   supplierName: text(200).nullable().optional(),
   supplyMode: supplyModeSchema.nullable().optional(),
   terms: text(200).nullable().optional(),
+});
+
+export const createTradieCommitmentSchema = z.object({
+  estimatedCents: cents.nullable(),
+  lastPaidDay: optionalDay,
+  milestoneId: id,
+  paidCents: cents,
+  projectId,
+  quotedCents: cents,
+  quotedTaxCents: cents.nullable(),
+  trade: text(120).min(1, "Choose the trade"),
+  tradieId: id,
 });
 
 export const cancelCommitmentSchema = z.object({ ...commitmentRef, reason });
@@ -317,6 +331,14 @@ export const receiptSchema = z.object({
 });
 
 export const voidReceiptSchema = z.object({ projectId, reason, receiptId: id });
+
+export const updateReceiptSchema = z.object({
+  amountCents: cents,
+  projectId,
+  receiptId: id,
+  receivedDay: day,
+  reference: text(120).nullable(),
+});
 
 export const settingsSchema = z.object({
   horizonWeeks: z.number().int(),
