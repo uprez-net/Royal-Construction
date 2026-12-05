@@ -2,6 +2,7 @@
 
 import { OfferCreationStatus } from "@/types/offer";
 import type { TenderExtractionWorkflowStreamEvent } from "@/lib/workflow/project";
+import type { ExtractionActivity } from "@/lib/projects/extraction-progress";
 import {
   COMPLIANCE_CHECKLIST_WORKFLOW,
   type ComplianceChecklistStreamEvent,
@@ -30,6 +31,8 @@ type WorkflowStreamState = {
 
   creatingOffer: OfferCreationStatus;
   extractingTender: TenderExtractionWorkflowStreamEvent;
+  /** Every progress line the extraction run has reported, latest per id. */
+  tenderActivity: ExtractionActivity[];
   extractingChecklist: ComplianceChecklistStreamEvent | null;
 
   startListening: (runId: string) => void;
@@ -92,9 +95,16 @@ export function WorkflowStreamProvider({
     useState<TenderExtractionWorkflowStreamEvent | null>(null);
   const [extractingChecklist, setExtractingChecklist] =
     useState<ComplianceChecklistStreamEvent | null>(null);
+  const [tenderActivity, setTenderActivity] = useState<ExtractionActivity[]>(
+    [],
+  );
 
   const abortRef = useRef<AbortController | null>(null);
   const startIndexRef = useRef(0);
+  // The run the stream position belongs to. A retry starts a new run in the
+  // same provider; reading it from the old run's position skipped its first
+  // events, the result among them when the old run had written as many.
+  const streamRunRef = useRef<string | null>(null);
 
   /**
    * ------------------------------------------------------------
@@ -112,7 +122,9 @@ export function WorkflowStreamProvider({
     // second run in the same provider look finished before it started.
     setExtractingTender(null);
     setExtractingChecklist(null);
+    setTenderActivity([]);
     startIndexRef.current = 0;
+    streamRunRef.current = null;
 
     abortRef.current?.abort();
     abortRef.current = null;
@@ -142,6 +154,12 @@ export function WorkflowStreamProvider({
 
     const controller = new AbortController();
     abortRef.current = controller;
+
+    if (streamRunRef.current !== id) {
+      streamRunRef.current = id;
+      startIndexRef.current = 0;
+      setTenderActivity([]);
+    }
 
     setRunId(id);
     setLoading(true);
@@ -194,10 +212,23 @@ export function WorkflowStreamProvider({
             // one route carries both.
             if (payload.workflow === COMPLIANCE_CHECKLIST_WORKFLOW) {
               setExtractingChecklist(payload);
+            } else if (payload.type === "activity" && payload.activity?.id) {
+              // Kept apart from extractingTender: several lines can land in one
+              // read, and a single "latest event" would drop all but the last.
+              const activity = payload.activity as ExtractionActivity;
+              setTenderActivity((current) => {
+                const index = current.findIndex(
+                  (entry) => entry.id === activity.id,
+                );
+                if (index === -1) return [...current, activity];
+                const next = current.slice();
+                next[index] = activity;
+                return next;
+              });
             } else if (
-              payload.type === "stage" ||
-              payload.type === "result" ||
-              payload.type === "error"
+              payload.type === "stage"
+              || payload.type === "result"
+              || payload.type === "error"
             ) {
               setExtractingTender(payload);
             } else if (payload.status) {
@@ -276,6 +307,7 @@ export function WorkflowStreamProvider({
       error,
       creatingOffer: creatingOffer ?? defaultCreatingOffer,
       extractingTender: extractingTender ?? defaultExtractingTender,
+      tenderActivity,
       // Null rather than a default event: the checklist modal renders nothing
       // until the run actually reports, and a synthetic "stage 0" would show a
       // progress bar for work that has not started.
@@ -291,6 +323,7 @@ export function WorkflowStreamProvider({
       error,
       creatingOffer,
       extractingTender,
+      tenderActivity,
       extractingChecklist,
       startListening,
       stopListening,

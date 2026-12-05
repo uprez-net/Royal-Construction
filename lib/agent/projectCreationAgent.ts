@@ -8,13 +8,11 @@ import {
   generateText,
   tool,
 } from "ai";
-import { gateway } from "@/lib/model";
+import { gateway, TEXT_MODEL_ID } from "@/lib/model";
 import z from "zod";
 import { LEAD_INFO_TO_PROJECT_INFERENCE_PROMPT } from "./project-prompt";
 import prisma from "@/lib/prisma";
 import type { OfferFile } from "@/types/offer-content";
-
-const MODEL_NAME = "zai/glm-5.3-flash" as const;
 
 const projectSpecsSchema = z.object({
   projectDescription: z
@@ -132,8 +130,7 @@ export const handleProjectSpecsGeneration = async (
 ): Promise<ProjectSpecs> => {
   try {
     const { output } = await generateText({
-      model: gateway(MODEL_NAME),
-      temperature: 0.15,
+      model: gateway(TEXT_MODEL_ID),
       stopWhen: stepCountIs(3),
       system: LEAD_INFO_TO_PROJECT_INFERENCE_PROMPT,
       tools: {
