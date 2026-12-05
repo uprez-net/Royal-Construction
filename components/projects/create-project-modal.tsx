@@ -189,9 +189,19 @@ export function CreateProjectModal({
     error: streamError,
     startListening,
     stopListening,
+    reset: resetStream,
   } = useWorkflowStream();
 
-  const upsertUploadActivity = (activity: ExtractionActivity) =>
+  // Each extraction attempt's number. An upload from an earlier attempt can
+  // still be running when the operator retries (its sibling failed); its
+  // progress must not land on the retry's rows.
+  const extractionAttemptRef = useRef(0);
+
+  const upsertUploadActivity = (
+    attempt: number,
+    activity: ExtractionActivity,
+  ) => {
+    if (attempt !== extractionAttemptRef.current) return;
     setUploadActivity((current) => {
       const index = current.findIndex((entry) => entry.id === activity.id);
       if (index === -1) return [...current, activity];
@@ -199,6 +209,7 @@ export function CreateProjectModal({
       next[index] = activity;
       return next;
     });
+  };
 
   /** Field key -> message, for the inline messages under each control. */
   const fieldErrorMap = useMemo(() => {
@@ -406,6 +417,7 @@ export function CreateProjectModal({
   }, [streamError, stage]);
 
   const resetWizard = () => {
+    extractionAttemptRef.current += 1;
     setStage("selection");
     setProgressStep(0);
     setUploadActivity([]);
@@ -434,6 +446,7 @@ export function CreateProjectModal({
   const uploadDocument = async (
     queuedFile: QueuedUploadFile,
     kind: UploadKind,
+    attempt: number,
   ) => {
     if (!selectedLeadId) {
       throw new Error("Select a lead before continuing.");
@@ -449,7 +462,7 @@ export function CreateProjectModal({
       label: `Uploading ${queuedFile.file.name}`,
     };
     const sizeStat = formatFileSize(queuedFile.file.size);
-    upsertUploadActivity({
+    upsertUploadActivity(attempt, {
       ...uploadLine,
       state: "running",
       startedAt: new Date(uploadStartedAt).toISOString(),
@@ -491,7 +504,7 @@ export function CreateProjectModal({
           } satisfies ClientPayload),
           abortSignal: controller.signal,
           onUploadProgress: ({ percentage }) => {
-            upsertUploadActivity({
+            upsertUploadActivity(attempt, {
               ...uploadLine,
               state: "running",
               startedAt: new Date(uploadStartedAt).toISOString(),
@@ -509,7 +522,7 @@ export function CreateProjectModal({
         },
       );
 
-      upsertUploadActivity({
+      upsertUploadActivity(attempt, {
         ...uploadLine,
         state: "done",
         durationMs: Date.now() - uploadStartedAt,
@@ -532,7 +545,7 @@ export function CreateProjectModal({
         kind,
       };
     } catch (error) {
-      upsertUploadActivity({
+      upsertUploadActivity(attempt, {
         ...uploadLine,
         state: "failed",
         durationMs: Date.now() - uploadStartedAt,
@@ -579,13 +592,18 @@ export function CreateProjectModal({
     setExtractionMessage("");
     setFailure(null);
     setProgressStep(0);
+    // A retry starts clean: the failed run's stream and progress lines go
+    // before the new uploads begin, so a failed upload here never shows
+    // beside the last run's events.
+    resetStream();
+    const attempt = ++extractionAttemptRef.current;
     setUploadActivity([]);
     setExtractionStartedAt(Date.now());
 
     try {
       const [tenderDocument, contractDocument] = await Promise.all([
-        uploadDocument(tenderQueue.files[0], "tender"),
-        uploadDocument(contractQueue.files[0], "contract"),
+        uploadDocument(tenderQueue.files[0], "tender", attempt),
+        uploadDocument(contractQueue.files[0], "contract", attempt),
       ]);
       setSourceDocuments({
         tender: tenderDocument,

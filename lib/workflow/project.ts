@@ -22,7 +22,10 @@ import {
 import { getStepMetadata, getWritable, sleep } from "workflow";
 import { findLeadById } from "@/lib/data/leads";
 import { ObjectToMarkdown } from "@/utils/converter";
-import { mergeExtractedOwners } from "@/lib/projects/extracted-owners";
+import {
+  isBlankExtractedOwner,
+  mergeExtractedOwners,
+} from "@/lib/projects/extracted-owners";
 import pLimit from "p-limit";
 import type { OCRPageObject } from "@mistralai/mistralai/models/components";
 
@@ -317,8 +320,17 @@ async function runChunkedExtraction(
   try {
     const result = await handleTenderExtractionGeneration(chunkInput);
     const durationMs = Date.now() - startedAt;
-    const found = summariseExtraction(result.extraction);
-    const owners = result.extraction.legalAdministrationOwners?.length ?? 0;
+    // Counted as the merge will count them: a row with nothing in it is
+    // nobody, so it is neither an owner nor a filled field here.
+    const partOwners = (
+      result.extraction.legalAdministrationOwners ?? []
+    ).filter((owner) => !isBlankExtractedOwner(owner));
+    const counted = {
+      ...result.extraction,
+      legalAdministrationOwners: partOwners,
+    };
+    const found = summariseExtraction(counted);
+    const owners = partOwners.length;
     await reportActivity({
       ...activity,
       state: result.ok ? "done" : "warning",
@@ -328,7 +340,7 @@ async function runChunkedExtraction(
         : `The model's answer was incomplete after ${formatDuration(durationMs)}; fields from this part may be missing`,
       stats: [
         ...(owners > 0 ? [`${owners} owner${owners === 1 ? "" : "s"}`] : []),
-        ...sectionStats(result.extraction),
+        ...sectionStats(counted),
       ],
     });
     return result;
@@ -372,6 +384,19 @@ async function failWorkflow(message: string) {
   }
   await sleep(5000); // Give the client time to receive the error message
   await closeWorkflowStream();
+}
+
+// A progress line written from the workflow body. Like reportActivity, a line
+// that cannot be written, retries spent, is logged and the extraction goes on:
+// losing a progress line must not lose the fields.
+async function writeActivity(activity: ExtractionActivity) {
+  try {
+    await writeToStream({ type: "activity", activity });
+  } catch (error) {
+    console.warn(
+      `Failed to write extraction progress (${activity.id}): ${errorText(error)}`,
+    );
+  }
 }
 
 async function emitStage(stage: ExtractionStage) {
@@ -489,23 +514,20 @@ const runExtractTenderAndContractDocuments = async (
       leadChunks.length,
     );
 
-    await writeToStream({
-      type: "activity",
-      activity: {
-        id: "plan",
-        stage: "Running structured extraction",
-        label: `Split into ${chunkCount} part${chunkCount === 1 ? "" : "s"}`,
-        state: "done",
-        detail:
-          chunkCount > CHUNK_CONCURRENCY
-            ? `${CHUNK_CONCURRENCY} run at a time; the rest wait their turn`
-            : "All parts run at once",
-        stats: [
-          `Tender ${tenderChunks.length}`,
-          `Contract ${contractChunks.length}`,
-          `Lead ${leadChunks.length}`,
-        ],
-      },
+    await writeActivity({
+      id: "plan",
+      stage: "Running structured extraction",
+      label: `Split into ${chunkCount} part${chunkCount === 1 ? "" : "s"}`,
+      state: "done",
+      detail:
+        chunkCount > CHUNK_CONCURRENCY
+          ? `${CHUNK_CONCURRENCY} run at a time; the rest wait their turn`
+          : "All parts run at once",
+      stats: [
+        `Tender ${tenderChunks.length}`,
+        `Contract ${contractChunks.length}`,
+        `Lead ${leadChunks.length}`,
+      ],
     });
 
     const chunkAt = (arr: string[], index: number) => arr[index] ?? "";
@@ -570,31 +592,28 @@ const runExtractTenderAndContractDocuments = async (
       owners === 0 ? "owners" : "",
     ].filter(Boolean);
 
-    await writeToStream({
-      type: "activity",
-      activity: {
-        id: "merge",
-        stage: "Preparing review",
-        label: `${autoFilledCount} of ${totalFields} fields filled`,
-        state:
-          failedParts > 0 || missingKeyFields.length > 0 ? "warning" : "done",
-        detail: [
-          failedParts > 0
-            ? `${failedParts} of ${chunkCount} part${chunkCount === 1 ? "" : "s"} could not be read`
-            : `Merged ${chunkCount} part${chunkCount === 1 ? "" : "s"}`,
-          missingKeyFields.length > 0
-            ? `Not found: ${missingKeyFields.join(", ")}`
-            : "",
-        ]
-          .filter(Boolean)
-          .join(". "),
-        stats: [
-          `${owners} owner${owners === 1 ? "" : "s"}`,
-          ...summariseExtraction(extracted).sections.map(
-            (section) => `${section.title} ${section.filled}/${section.total}`,
-          ),
-        ],
-      },
+    await writeActivity({
+      id: "merge",
+      stage: "Preparing review",
+      label: `${autoFilledCount} of ${totalFields} fields filled`,
+      state:
+        failedParts > 0 || missingKeyFields.length > 0 ? "warning" : "done",
+      detail: [
+        failedParts > 0
+          ? `${failedParts} of ${chunkCount} part${chunkCount === 1 ? "" : "s"} could not be read`
+          : `Merged ${chunkCount} part${chunkCount === 1 ? "" : "s"}`,
+        missingKeyFields.length > 0
+          ? `Not found: ${missingKeyFields.join(", ")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(". "),
+      stats: [
+        `${owners} owner${owners === 1 ? "" : "s"}`,
+        ...summariseExtraction(extracted).sections.map(
+          (section) => `${section.title} ${section.filled}/${section.total}`,
+        ),
+      ],
     });
 
     const result: TenderExtractionResult = {

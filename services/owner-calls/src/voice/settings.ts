@@ -22,11 +22,13 @@ export const VOICE_AGENT_MODEL = "openai/gpt-live-1.1";
  *
  * GPT-6 Luna Fast since 2026-12-05, the model the app's other AI calls use
  * (TEXT_MODEL_ID in the app's lib/model.ts), so no GLM model is left in use.
- * Probed that day, through the app's copy of the desk, on end, transfer and
- * carry-on transcripts: right on all nine, in 0.6 to 1.3 s, within the
- * 200-token cap. Before it, zai/glm-5.3-flash, chosen on
- * 2026-11-12 for being right on every probe transcript, including not
- * transferring before Mili has told the caller, in about a second.
+ * Probed that day through this desk: right on 12 of 12 owner-call transcripts
+ * (ask_hermes once the owner holds and not before, a long question, and
+ * hand_to_hermes with call_back and timing), in 0.6 to 1 s. It reasons, so
+ * the desk's output cap leaves room for that (DESK_MAX_OUTPUT_TOKENS in
+ * desk.ts). Before it, zai/glm-5.3-flash, chosen on 2026-11-12 for being
+ * right on every probe transcript, including not transferring before Mili
+ * has told the caller, in about a second.
  */
 export const VOICE_AGENT_DESK_MODEL = "openai/gpt-6-luna-fast";
 
