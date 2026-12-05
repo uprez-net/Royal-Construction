@@ -418,6 +418,13 @@ const stage = (overrides: Partial<StageClaimInput>): StageClaimInput => ({
   claim: null,
   contractExCents: 100_000,
   contractTaxCents: 10_000,
+  expected: {
+    after: "Slab",
+    day: "2027-01-10",
+    months: 2,
+    monthsAfterOnboarding: 4,
+    stage: "Frame",
+  },
   forecast: {
     activityCount: 2,
     assumed: false,
@@ -497,10 +504,70 @@ describe("client cash in", () => {
     assert.equal(events[0].originalDay, "2026-11-20");
   });
 
-  test("before its claim, a stage is expected on its forecast completion", () => {
+  test("before its claim, a stage is expected on the credit schedule, not the build sequence", () => {
     const { events } = clientEvents([stage({})], [], "2026-11-30");
     assert.equal(events[0].status, "FORECAST");
-    assert.equal(events[0].day, "2026-12-15");
+    // The build sequence forecasts completion on 15 Dec; the money is
+    // expected on its credit-schedule day.
+    assert.equal(events[0].day, "2027-01-10");
+    assert.match(events[0].assumption ?? "", /2 months after Slab/);
+  });
+
+  test("a stage expected on a day already past is carried to today", () => {
+    const { events } = clientEvents(
+      [
+        stage({
+          expected: {
+            after: "Slab",
+            day: "2026-11-02",
+            months: 2,
+            monthsAfterOnboarding: 4,
+            stage: "Frame",
+          },
+        }),
+      ],
+      [],
+      "2026-11-30",
+    );
+    assert.equal(events[0].day, "2026-11-30");
+    assert.equal(events[0].originalDay, "2026-11-02");
+  });
+
+  test("a credit entered with a day to come is expected, not received, and takes its share off the forecast", () => {
+    const { events } = clientEvents(
+      [
+        stage({
+          receipts: [
+            {
+              amountCents: 44_000,
+              day: "2026-11-20",
+              id: "r1",
+              reference: null,
+            },
+            {
+              amountCents: 22_000,
+              day: "2026-12-20",
+              id: "r2",
+              reference: "EFT",
+            },
+          ],
+        }),
+      ],
+      [],
+      "2026-11-30",
+    );
+    const past = events.find((e) => e.id === "receipt:r1")!;
+    const future = events.find((e) => e.id === "receipt:r2")!;
+    const rest = events.find((e) => e.id === "stage:Frame")!;
+    assert.equal(past.actual, true);
+    assert.equal(past.status, "RECEIVED");
+    assert.equal(future.actual, false);
+    assert.equal(future.status, "FORECAST");
+    assert.equal(future.day, "2026-12-20");
+    // 110,000 inc GST less 44,000 and 22,000 credited: 44,000 still expected.
+    assert.equal(rest.exCents + (rest.taxCents ?? 0), 44_000);
+    // Only the credit already made counts in cash today.
+    assert.equal(cashToday(events, "2026-11-30", null).cents, 44_000);
   });
 });
 

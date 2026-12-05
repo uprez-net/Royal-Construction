@@ -224,6 +224,36 @@ export function CommitmentDetail({
             {commitment.tradieName ? (
               <Fact label="Tradie">{commitment.tradieName}</Fact>
             ) : null}
+            {commitment.source === "MANUAL" && commitment.milestoneId ? (
+              <Fact label="Activity">
+                {commitment.activities[0] ?? "—"}
+                {commitment.trade ? (
+                  <span className="block text-xs text-muted-foreground">
+                    {commitment.trade}
+                  </span>
+                ) : null}
+              </Fact>
+            ) : null}
+            <Fact label="Estimated">
+              {commitment.estimate ? (
+                <>
+                  <span className="font-mono">
+                    {formatCents(commitment.estimate.cents)}
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    {commitment.estimate.source === "TYPED"
+                      ? "Entered against it"
+                      : commitment.estimate.sharedActivities
+                        ? "Cost schedule budget, shared with other commitments on the same activity"
+                        : "Cost schedule budget for its activities"}
+                  </span>
+                </>
+              ) : (
+                <span className="text-muted-foreground">
+                  Not on an activity with a budget
+                </span>
+              )}
+            </Fact>
             {commitment.supplierName ? (
               <Fact label="Paid to">
                 {commitment.supplierName}
@@ -301,6 +331,11 @@ export function CommitmentDetail({
                 {formatCents(figures.paidCents)}
               </span>{" "}
               <span className="text-xs text-muted-foreground">inc GST</span>
+              {commitment.lastPaidDay ? (
+                <span className="block text-xs text-muted-foreground">
+                  Last payment {formatDay(commitment.lastPaidDay)}
+                </span>
+              ) : null}
             </Fact>
             <Fact label="Left to bill">
               <span
@@ -432,7 +467,7 @@ export function CommitmentDetail({
             )}
           </Section>
 
-          {commitment.kind === "TRADE" ? (
+          {commitment.kind === "TRADE" && commitment.source === "BOOKINGS" ? (
             <Section title="Bookings in this package">
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-sm">

@@ -80,6 +80,7 @@ const CALLER_CHECKS = new Set([
   // authorizeProject -- before it reads a figure or writes anything.
   "getProjectFinanceOverview",
   "createCommitment",
+  "createTradieCommitment",
   "updateCommitment",
   "cancelCommitment",
   "addCommitmentChange",
@@ -108,6 +109,7 @@ const CALLER_CHECKS = new Set([
   "prepareAllowanceCheckEmail",
   "sendAllowanceCheckEmail",
   "recordClientReceipt",
+  "updateClientReceipt",
   "voidClientReceipt",
   "updateFinancialSettings",
   "setBillWithheld",

@@ -35,9 +35,10 @@ import {
   toCents,
   type Cents,
 } from "../tradies/billing-rules";
-import { bookingTrade } from "../tradies/request-rules";
+import { bookingTrade, tradieTrades } from "../tradies/request-rules";
 import { BAS_ROW_KEY, basEvents, type BasSettings } from "./bas";
-import { addDays, dayKey, type DayKey } from "./calendar";
+import { addDays, DEFAULT_TIME_ZONE, dayKey, type DayKey } from "./calendar";
+import { expectedCreditDays } from "./cash-in-schedule";
 import { loadCompanyFinanceForOverview } from "./company-finance";
 import {
   billEvents,
@@ -45,6 +46,7 @@ import {
   cashToday,
   clientEvents,
   commitmentEvents,
+  expectedRule,
   lowestPoint,
   type CashEvent,
   type CashGrid,
@@ -85,7 +87,6 @@ import { resolveStagePrices, stageCommercials } from "./stage-prices";
 // workflow, bookings change from the Tradies tab and Eve, and a stale cash
 // figure is the kind of wrong number nobody notices until it matters.
 
-const DEFAULT_TIME_ZONE = "Australia/Sydney";
 /** The cash row for recorded tradie bills not yet matched to a package. */
 const UNALLOCATED_ROW_KEY = "unallocated-bills";
 const cents = (value: { toString(): string } | null | undefined) =>
@@ -108,6 +109,22 @@ export type FinanceCommitment = Omit<CommitmentInput, "bookings"> & {
     readonly reference: string;
     readonly status: SupplierOrderStatus;
   } | null;
+  /** The activity a tradie entered by hand is for. */
+  readonly milestoneId: string | null;
+  /**
+   * Ex GST: what the offer's cost schedule expected it to cost. TYPED when
+   * entered against the commitment; COST_SCHEDULE when read from the budgets
+   * the cost schedule gave the activities it is on, each shared evenly
+   * between the commitments on it. Null when it is on no activity.
+   */
+  readonly estimate: {
+    readonly cents: Cents;
+    readonly source: "TYPED" | "COST_SCHEDULE";
+    /** Activities whose budget is shared with other commitments. */
+    readonly sharedActivities: number;
+  } | null;
+  /** The day the last payment on it was made, if any has been. */
+  readonly lastPaidDay: DayKey | null;
 };
 
 export type FinanceStage = {
@@ -118,11 +135,22 @@ export type FinanceStage = {
   readonly exCents: Cents | null;
   readonly taxCents: Cents | null;
   readonly forecast: StageForecast;
+  /** When the stage's money is expected, on the office's credit schedule. */
+  readonly expected: {
+    readonly day: DayKey;
+    /** "2 months after Slab". */
+    readonly rule: string;
+  };
   readonly claim: StageClaimInput["claim"];
   readonly receipts: readonly (StageClaimInput["receipts"][number] & {
     readonly superseded: boolean;
+    /** Its day is still to come: expected, not yet in the bank. */
+    readonly upcoming: boolean;
   })[];
+  /** Credited to date, inc GST: what has reached the bank. */
   readonly receivedCents: Cents;
+  /** Inc GST: credits entered by hand with a day still to come. */
+  readonly upcomingCents: Cents;
 };
 
 export type InboxConfidence = {
@@ -310,6 +338,8 @@ export type ProjectFinanceOverview = {
     readonly gstIncluded: boolean;
     /** False when the contract's claim schedule could not be read. */
     readonly readable: boolean;
+    /** The day the customer was onboarded: the credit schedule starts here. */
+    readonly onboardedDay: DayKey;
   };
   readonly kpis: {
     readonly contract: {
@@ -409,7 +439,19 @@ export type ProjectFinanceOverview = {
     readonly id: string;
     readonly name: string;
     readonly stage: ProjectStage;
+    /** Ex GST: the budget the offer's cost schedule gave it, its own part. */
+    readonly budgetCents: Cents;
+    /** The trades the build sequence says it needs; empty for any. */
+    readonly trades: readonly string[];
   }[];
+  /** The live tradies, for the Add tradie picker. */
+  readonly tradies: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly trades: readonly string[];
+  }[];
+  /** The live trade categories, for the Add tradie picker. */
+  readonly tradeTypes: readonly string[];
 };
 
 /** Read off an emailed bill: how complete and self-consistent it is. */
@@ -539,9 +581,12 @@ export async function getProjectFinanceOverview(
     auditRows,
     orders,
     supplierRows,
+    tradieRows,
+    tradeTypeRows,
   ] = await Promise.all([
     db.project.findUniqueOrThrow({
       select: {
+        createdAt: true,
         id: true,
         location: true,
         name: true,
@@ -555,11 +600,14 @@ export async function getProjectFinanceOverview(
     db.milestone.findMany({
       select: {
         actualDate: true,
+        budget: true,
         estimatedDays: true,
         id: true,
         name: true,
         order: true,
+        parentId: true,
         projectStage: true,
+        requiredTradeTypes: { select: { label: true } },
         startDate: true,
         status: true,
         targetDate: true,
@@ -695,6 +743,7 @@ export async function getProjectFinanceOverview(
         supplierOrder: {
           select: { id: true, reference: true, status: true },
         },
+        tradie: { select: { name: true } },
       },
       where: { projectId },
     }),
@@ -719,6 +768,16 @@ export async function getProjectFinanceOverview(
     db.supplier.findMany({
       orderBy: { name: "asc" },
       select: { email: true, id: true, name: true, terms: true },
+      where: { archivedAt: null },
+    }),
+    db.tradie.findMany({
+      orderBy: { name: "asc" },
+      select: { id: true, name: true, trade: true, trades: true },
+      where: { archivedAt: null },
+    }),
+    db.tradeType.findMany({
+      orderBy: { label: "asc" },
+      select: { label: true },
       where: { archivedAt: null },
     }),
   ]);
@@ -758,6 +817,9 @@ export async function getProjectFinanceOverview(
   });
   const contractStages = matchPaymentStagesToProjectStages(paymentStages);
   const claimByStage = new Map(claims.map((c) => [c.projectStage, c]));
+  // The customer is onboarded when the won offer becomes this project.
+  const onboardedDay = day(project.createdAt)!;
+  const expectedCredits = expectedCreditDays(onboardedDay);
 
   const stageInputs: StageClaimInput[] = STAGE_ORDER.map((stage) => {
     const price = prices[stage];
@@ -787,6 +849,7 @@ export async function getProjectFinanceOverview(
           ? price.claimCents - price.exGstCents
           : null
         : null,
+      expected: expectedCredits[stage],
       forecast: stageForecasts[stage],
       fromContract: Boolean(contractStages[stage]),
       label: `${PROJECT_STAGE_LABELS[stage]} claim`,
@@ -988,6 +1051,8 @@ export async function getProjectFinanceOverview(
     bookings: (CommitmentBookingInput & { label: string })[];
     supplierId: string | null;
     order: FinanceCommitment["order"];
+    milestoneId: string | null;
+    typedEstimateCents: Cents | null;
   })[] = [];
 
   for (const group of trades.values()) {
@@ -1012,10 +1077,12 @@ export async function getProjectFinanceOverview(
       supplierId: null,
       supplierName: null,
       order: null,
+      milestoneId: null,
       supplyMode: row?.supplyMode ?? null,
       trade: group.trade,
       tradieId: group.tradieId,
       tradieName: group.tradieName,
+      typedEstimateCents: cents(row?.estimatedAmount),
     });
   }
 
@@ -1052,10 +1119,12 @@ export async function getProjectFinanceOverview(
       supplierId: hbcfRow?.supplierId ?? null,
       supplierName: hbcfRow?.supplierName ?? "icare HBCF",
       order: null,
+      milestoneId: hbcfRow?.milestoneId ?? null,
       supplyMode: hbcfRow?.supplyMode ?? "PROJECT_COST",
       trade: null,
       tradieId: null,
       tradieName: null,
+      typedEstimateCents: cents(hbcfRow?.estimatedAmount),
     });
   }
 
@@ -1087,38 +1156,112 @@ export async function getProjectFinanceOverview(
       key: row.sourceKey ?? row.id,
       kind: row.kind,
       label:
-        (row.supplierOrder ? `${row.supplierOrder.reference} · ` : "")
-        + (row.supplierName && row.supplierName !== row.description
-          ? `${row.description} · ${row.supplierName}`
-          : row.description),
+        // A tradie entered by hand reads as a booked package does.
+        row.kind === CommitmentKind.TRADE && row.tradie
+          ? `${row.tradie.name} · ${row.trade ?? row.description}`
+          : (row.supplierOrder ? `${row.supplierOrder.reference} · ` : "")
+            + (row.supplierName && row.supplierName !== row.description
+              ? `${row.description} · ${row.supplierName}`
+              : row.description),
       source: row.source,
       sourceBaseCents: null,
       supplierEmail: row.supplierEmail,
       supplierId: row.supplierId,
       supplierName: row.supplierName,
       order: row.supplierOrder,
+      milestoneId: row.milestoneId,
       supplyMode: row.supplyMode,
       trade: row.trade,
       tradieId: row.tradieId,
-      tradieName: null,
+      tradieName: row.tradie?.name ?? null,
+      typedEstimateCents: cents(row.estimatedAmount),
     });
   }
 
   const live = commitmentInputs.filter((c) => !c.cancelled);
+
+  // ---- estimates, from the offer's cost schedule ----------------------------
+  // Each activity's budget is what the cost schedule gave it when the project
+  // was created from the offer (createMilestonesFromTemplate). A parent's
+  // budget is its children's added up, so only its own part is counted here,
+  // and an activity shared by several commitments is split evenly between
+  // them -- the same even split the cost schedule's own lines get -- so the
+  // estimates never add up to more than the budgets.
+  const childBudget = new Map<string, Cents>();
+  for (const m of milestones) {
+    if (!m.parentId) continue;
+    childBudget.set(
+      m.parentId,
+      (childBudget.get(m.parentId) ?? 0) + toCents(m.budget),
+    );
+  }
+  const ownBudget = (id: string): Cents => {
+    const m = milestoneById.get(id);
+    if (!m) return 0;
+    return Math.max(0, toCents(m.budget) - (childBudget.get(id) ?? 0));
+  };
+  const activityIdsOf = (input: (typeof live)[number]) =>
+    new Set(
+      [
+        ...input.bookings.map((b) => b.milestoneId),
+        input.milestoneId,
+        ...input.allocations.map((a) => a.milestoneId),
+      ].filter((id): id is string => Boolean(id && milestoneById.has(id))),
+    );
+  const sharers = new Map<string, number>();
+  for (const input of live) {
+    for (const id of activityIdsOf(input)) {
+      sharers.set(id, (sharers.get(id) ?? 0) + 1);
+    }
+  }
+  const estimateOf = (
+    input: (typeof live)[number],
+  ): FinanceCommitment["estimate"] => {
+    if (input.typedEstimateCents !== null) {
+      return {
+        cents: input.typedEstimateCents,
+        sharedActivities: 0,
+        source: "TYPED",
+      };
+    }
+    const ids = [...activityIdsOf(input)];
+    const total = ids.reduce(
+      (t, id) => t + Math.round(ownBudget(id) / (sharers.get(id) ?? 1)),
+      0,
+    );
+    if (ids.length === 0 || total <= 0) return null;
+    return {
+      cents: total,
+      sharedActivities: ids.filter((id) => (sharers.get(id) ?? 0) > 1).length,
+      source: "COST_SCHEDULE",
+    };
+  };
+
   const commitments: FinanceCommitment[] = live
-    .map((input) => {
+    .map(({ typedEstimateCents: _typed, ...input }) => {
       const figures = commitmentFigures(input);
+      const handActivity = input.milestoneId
+        ? milestoneById.get(input.milestoneId)?.name
+        : undefined;
       const activities = [
         ...new Set(
-          input.bookings
-            .map((b) => b.milestoneName)
-            .filter((name): name is string => Boolean(name)),
+          [...input.bookings.map((b) => b.milestoneName), handActivity].filter(
+            (name): name is string => Boolean(name),
+          ),
         ),
       ];
+      const lastPaidDay =
+        input.bills
+          .filter((b) => b.paidCents > 0 && b.paidDay)
+          .map((b) => b.paidDay!)
+          .sort()
+          .at(-1) ?? null;
       return {
         ...input,
         activities,
+        estimate: estimateOf({ ...input, typedEstimateCents: _typed }),
         figures,
+        lastPaidDay,
         materialIds: input.rowId
           ? (materialsByCommitment.get(input.rowId) ?? []).map((m) => m.id)
           : [],
@@ -1876,6 +2019,13 @@ export async function getProjectFinanceOverview(
     client.events
       .filter((e) => e.source.stage === stage && e.actual)
       .reduce((t, e) => t + e.exCents + (e.taxCents ?? 0), 0);
+  const upcomingByStage = (stage: ProjectStage) =>
+    client.events
+      .filter(
+        (e) =>
+          e.source.stage === stage && e.source.type === "RECEIPT" && !e.actual,
+      )
+      .reduce((t, e) => t + e.exCents + (e.taxCents ?? 0), 0);
 
   return {
     asOf,
@@ -1914,10 +2064,12 @@ export async function getProjectFinanceOverview(
     },
     contract: {
       gstIncluded,
+      onboardedDay,
       readable: commercials.ok,
       stages: stageInputs.map((s) => ({
         claim: s.claim,
         exCents: s.claim?.subTotalCents ?? s.contractExCents,
+        expected: { day: s.expected.day, rule: expectedRule(s.expected) },
         forecast: s.forecast,
         fromContract: s.fromContract,
         label: PROJECT_STAGE_LABELS[s.stage],
@@ -1925,10 +2077,12 @@ export async function getProjectFinanceOverview(
         receipts: s.receipts.map((r) => ({
           ...r,
           superseded: Boolean(s.claim && s.claim.paidCents > 0),
+          upcoming: r.day > asOf,
         })),
         receivedCents: receivedByStage(s.stage),
         stage: s.stage,
         taxCents: s.claim?.taxCents ?? s.contractTaxCents,
+        upcomingCents: upcomingByStage(s.stage),
       })),
       variations: variationInputs,
     },
@@ -1999,7 +2153,13 @@ export async function getProjectFinanceOverview(
     materials: financeMaterials,
     milestones: [...milestones]
       .sort((a, b) => a.order - b.order)
-      .map((m) => ({ id: m.id, name: m.name, stage: m.projectStage })),
+      .map((m) => ({
+        budgetCents: ownBudget(m.id),
+        id: m.id,
+        name: m.name,
+        stage: m.projectStage,
+        trades: m.requiredTradeTypes.map((t) => t.label),
+      })),
     projectId,
     projectName: project.name,
     siteAddress: project.location || null,
@@ -2026,6 +2186,12 @@ export async function getProjectFinanceOverview(
       version: order.version,
     })),
     suppliers: supplierRows,
+    tradeTypes: tradeTypeRows.map((t) => t.label),
+    tradies: tradieRows.map((t) => ({
+      id: t.id,
+      name: t.name,
+      trades: tradieTrades(t),
+    })),
     settings: {
       horizonWeeks: settings?.horizonWeeks ?? 26,
       openingBalanceCents: cents(settings?.openingBalance),

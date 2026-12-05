@@ -36,7 +36,7 @@
     "pg": "8.21.0",
     "pino": "10.4.0",
     "prisma": "7.10.0",
-    "ws": "8.21.3",
+    "ws": "8.23.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -56,7 +56,10 @@
       "prisma"
     ],
     "overrides": {
-      "minimatch@>=7.0.0 <11.0.1": "11.0.4"
+      "minimatch@>=7.0.0 <11.0.8": "^11.0.8",
+      "@prisma/config>deepmerge-ts": "^8.0.2",
+      "@prisma/config>effect": "3.22.4",
+      "mysql2": "^3.23.1"
     }
   }
 }

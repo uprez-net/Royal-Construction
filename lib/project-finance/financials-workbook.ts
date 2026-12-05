@@ -262,29 +262,33 @@ export async function buildFinancialsWorkbook(
     "Commitment",
     "Kind",
     "Supply mode",
+    "Estimated ex GST",
     "Agreed ex GST",
     "Billed ex GST",
     "Withheld ex GST",
     "Paid inc GST",
+    "Last payment",
     "Left to bill",
     "Earned",
     "Next cash out",
     "Flags",
   ]);
-  [44, 14, 18, 14, 14, 14, 14, 14, 14, 14, 60].forEach((width, i) => {
+  [44, 14, 18, 14, 14, 14, 14, 14, 14, 14, 14, 14, 60].forEach((width, i) => {
     commitments.getColumn(i + 1).width = width;
   });
-  money(commitments, [4, 5, 6, 7, 8, 9]);
+  money(commitments, [4, 5, 6, 7, 8, 10, 11]);
   for (const c of overview.commitments) {
     const f = c.figures;
     commitments.addRow([
       c.label,
       c.kind,
       c.supplyMode ?? "Not set",
+      c.estimate ? c.estimate.cents / 100 : "",
       f.agreedCents / 100,
       f.billedCents / 100,
       c.bills.reduce((t, b) => t + b.withheldCents, 0) / 100,
       f.paidCents / 100,
+      c.lastPaidDay ?? "",
       f.leftToBillCents / 100,
       f.earnedCents / 100,
       f.nextCashOut ? f.nextCashOut.day : "",
@@ -361,15 +365,18 @@ export async function buildFinancialsWorkbook(
     "Ex GST",
     "GST",
     "From the contract",
+    "Expected credit",
+    "Counted",
     "Forecast completion",
     "Claim",
     "Claim due",
-    "Received inc GST",
+    "Credited inc GST",
+    "Credits due inc GST",
   ]);
-  [22, 8, 14, 12, 16, 18, 14, 12, 16].forEach((width, i) => {
+  [22, 8, 14, 12, 16, 16, 24, 18, 14, 12, 16, 16].forEach((width, i) => {
     claims.getColumn(i + 1).width = width;
   });
-  money(claims, [3, 4, 9]);
+  money(claims, [3, 4, 11, 12]);
   for (const stage of overview.contract.stages) {
     claims.addRow([
       stage.label,
@@ -377,10 +384,13 @@ export async function buildFinancialsWorkbook(
       dollars(stage.exCents),
       dollars(stage.taxCents),
       stage.fromContract ? "Yes" : "Standard schedule",
+      stage.expected.day,
+      stage.expected.rule,
       stage.forecast.completedOn ?? stage.forecast.forecastCompletion,
       stage.claim?.invoiceNumber ?? "",
       stage.claim?.dueDay ?? "",
       stage.receivedCents / 100,
+      stage.upcomingCents / 100,
     ]);
   }
 

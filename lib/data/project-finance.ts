@@ -36,6 +36,7 @@ import {
   cancelPlannedPayment,
   correctEarnedValue,
   createCommitment,
+  createTradieCommitment,
   decideCommitmentChange,
   recordBillPayment,
   recordCommitmentBill,
@@ -61,6 +62,7 @@ import {
 } from "@/lib/domain/project-finance/overview";
 import {
   recordClientReceipt,
+  updateClientReceipt,
   updateFinancialSettings,
   voidClientReceipt,
 } from "@/lib/domain/project-finance/receipts";
@@ -100,6 +102,7 @@ import {
   correctMaterialSchema,
   createCommitmentSchema,
   createMaterialSchema,
+  createTradieCommitmentSchema,
   decideChangeSchema,
   decideInboxSchema,
   matchBillSchema,
@@ -111,6 +114,7 @@ import {
   updateCommitmentSchema,
   updateMaterialSchema,
   updatePlanSchema,
+  updateReceiptSchema,
   voidBillSchema,
   voidReceiptSchema,
   withholdBillSchema,
@@ -236,6 +240,15 @@ export async function createCommitmentAction(raw: unknown) {
   return answer(async (principal) => {
     const input = parse(createCommitmentSchema, raw);
     return prisma.$transaction((tx) => createCommitment(principal, input, tx));
+  });
+}
+
+export async function createTradieCommitmentAction(raw: unknown) {
+  return answer(async (principal) => {
+    const input = parse(createTradieCommitmentSchema, raw);
+    return prisma.$transaction((tx) =>
+      createTradieCommitment(principal, input, tx),
+    );
   });
 }
 
@@ -647,6 +660,15 @@ export async function recordClientReceiptAction(raw: unknown) {
     const input = parse(receiptSchema, raw);
     return prisma.$transaction((tx) =>
       recordClientReceipt(principal, input, tx),
+    );
+  });
+}
+
+export async function updateClientReceiptAction(raw: unknown) {
+  return answer(async (principal) => {
+    const input = parse(updateReceiptSchema, raw);
+    return prisma.$transaction((tx) =>
+      updateClientReceipt(principal, input, tx),
     );
   });
 }

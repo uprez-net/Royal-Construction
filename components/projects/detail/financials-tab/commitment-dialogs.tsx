@@ -18,6 +18,7 @@ import {
   addPlannedPaymentAction,
   correctEarnedValueAction,
   createCommitmentAction,
+  createTradieCommitmentAction,
   recordBillPaymentAction,
   setBillWithheldAction,
   setCommitmentAllocationsAction,
@@ -149,7 +150,9 @@ export function CreateCommitmentDialog({
   const [tax, setTax] = useState("");
   const [terms, setTerms] = useState("");
   const [payDay, setPayDay] = useState("");
+  const [estimate, setEstimate] = useState("");
   useOnOpen(open, () => {
+    setEstimate("");
     setKind("SUPPLIER");
     setDescription("");
     setSupplier("");
@@ -162,6 +165,7 @@ export function CreateCommitmentDialog({
   });
   const amountCents = parseCents(amount);
   const taxCents = parseCents(tax);
+  const estimateInvalid = isBadAmount(estimate);
   return (
     <ActionDialog
       open={open}
@@ -170,7 +174,12 @@ export function CreateCommitmentDialog({
       description="Entered by hand until supplier orders are placed in the app. A tradie's package comes from their quote instead."
       submitLabel="Add commitment"
       wide
-      disabled={amountCents === null || !description.trim() || !supplier.trim()}
+      disabled={
+        amountCents === null
+        || !description.trim()
+        || !supplier.trim()
+        || estimateInvalid
+      }
       onSubmit={async () => {
         const outcome = await run(
           () =>
@@ -178,6 +187,7 @@ export function CreateCommitmentDialog({
               baseCents: amountCents,
               baseTaxCents: taxCents,
               description,
+              estimatedCents: parseCents(estimate),
               expectedPaymentDay: payDay || null,
               kind,
               projectId,
@@ -236,6 +246,17 @@ export function CreateCommitmentDialog({
           required
         />
         <MoneyField
+          label="Estimated amount ex GST"
+          value={estimate}
+          onChange={setEstimate}
+          invalid={estimateInvalid}
+          hint={
+            estimateInvalid
+              ? "Enter an amount, or leave it empty."
+              : "What the offer's cost schedule allowed for it, if known."
+          }
+        />
+        <MoneyField
           label="Amount ex GST"
           value={amount}
           onChange={setAmount}
@@ -272,6 +293,215 @@ export function CreateCommitmentDialog({
   );
 }
 
+/**
+ * Add a tradie the office has engaged on an activity, outside the app's
+ * bookings: stage, then activity, then trade, then the tradie listed under it.
+ * The activity's budget from the cost schedule is shown, not typed in: left
+ * empty, the estimate is read from it, shared evenly with anyone else on the
+ * activity. Only an estimate the office types is stored.
+ */
+export function CreateTradieCommitmentDialog({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const { run, projectId, openView, overview } = useFinance();
+  const [stage, setStage] = useState("");
+  const [activityId, setActivityId] = useState("");
+  const [trade, setTrade] = useState("");
+  const [tradieId, setTradieId] = useState("");
+  const [estimate, setEstimate] = useState("");
+  const [quoted, setQuoted] = useState("");
+  const [quotedTax, setQuotedTax] = useState("");
+  const [paid, setPaid] = useState("");
+  const [paidDay, setPaidDay] = useState("");
+  useOnOpen(open, () => {
+    setStage("");
+    setActivityId("");
+    setTrade("");
+    setTradieId("");
+    setEstimate("");
+    setQuoted("");
+    setQuotedTax("");
+    setPaid("");
+    setPaidDay("");
+  });
+
+  const stages = overview.contract.stages.filter((s) =>
+    overview.milestones.some((m) => m.stage === s.stage),
+  );
+  const activities = overview.milestones.filter((m) => m.stage === stage);
+  const activity = overview.milestones.find((m) => m.id === activityId);
+  const sameTrade = (a: string, b: string) =>
+    a.trim().toLowerCase() === b.trim().toLowerCase();
+  // The trades the build sequence names for the activity, or any trade when
+  // it names none.
+  const trades = activity
+    ? activity.trades.length
+      ? activity.trades
+      : overview.tradeTypes
+    : [];
+  const tradies = trade
+    ? overview.tradies.filter((t) => t.trades.some((x) => sameTrade(x, trade)))
+    : [];
+
+  const chooseStage = (next: string) => {
+    setStage(next);
+    setActivityId("");
+    setTrade("");
+    setTradieId("");
+  };
+  const chooseActivity = (next: string) => {
+    setActivityId(next);
+    const chosen = overview.milestones.find((m) => m.id === next);
+    // One trade named: it is the trade.
+    setTrade(chosen?.trades.length === 1 ? chosen.trades[0] : "");
+    setTradieId("");
+  };
+  const chooseTrade = (next: string) => {
+    setTrade(next);
+    setTradieId("");
+  };
+
+  const quotedCents = parseCents(quoted);
+  const paidCents = paid.trim() ? parseCents(paid) : 0;
+  const invalid =
+    isBadAmount(estimate)
+    || isBadAmount(quotedTax)
+    || paidCents === null
+    || (paidCents > 0 && !paidDay)
+    || (paidCents === 0 && Boolean(paidDay));
+
+  return (
+    <ActionDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Add a tradie"
+      description="A tradie engaged on an activity, with their quote and what has been paid to them so far. A tradie booked through the app already has their package here from the booking."
+      submitLabel="Add tradie"
+      wide
+      disabled={
+        !activityId || !trade || !tradieId || quotedCents === null || invalid
+      }
+      onSubmit={async () => {
+        const outcome = await run(
+          () =>
+            createTradieCommitmentAction({
+              estimatedCents: parseCents(estimate),
+              lastPaidDay: paidDay || null,
+              milestoneId: activityId,
+              paidCents: paidCents ?? 0,
+              projectId,
+              quotedCents,
+              quotedTaxCents: parseCents(quotedTax),
+              trade,
+              tradieId,
+            }),
+          "Tradie added.",
+        );
+        if (outcome.ok) openView("commitments");
+        return outcome;
+      }}
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <SelectField
+          label="Start milestone"
+          value={stage}
+          onChange={chooseStage}
+          required
+          placeholder="Choose the stage"
+          options={stages.map((s) => ({ label: s.label, value: s.stage }))}
+        />
+        <SelectField
+          label="Activity"
+          value={activityId}
+          onChange={chooseActivity}
+          required
+          placeholder={stage ? "Choose the activity" : "Choose the stage first"}
+          options={activities.map((m) => ({
+            label:
+              m.budgetCents > 0
+                ? `${m.name} · ${formatCents(m.budgetCents)}`
+                : m.name,
+            value: m.id,
+          }))}
+        />
+        <SelectField
+          label="Trade category"
+          value={trade}
+          onChange={chooseTrade}
+          required
+          placeholder={
+            activityId ? "Choose the trade" : "Choose the activity first"
+          }
+          options={trades.map((t) => ({ label: t, value: t }))}
+        />
+        <SelectField
+          label="Tradie"
+          value={tradieId}
+          onChange={setTradieId}
+          required
+          placeholder={
+            !trade
+              ? "Choose the trade first"
+              : tradies.length
+                ? "Choose the tradie"
+                : "No tradie is listed under this trade"
+          }
+          options={tradies.map((t) => ({ label: t.name, value: t.id }))}
+        />
+        <MoneyField
+          label="Estimated amount ex GST"
+          value={estimate}
+          onChange={setEstimate}
+          invalid={isBadAmount(estimate)}
+          hint={
+            isBadAmount(estimate)
+              ? "Enter an amount, or leave it empty."
+              : activity && activity.budgetCents > 0
+                ? `Empty: the cost schedule's ${formatCents(activity.budgetCents)} for ${activity.name}, shared with anyone else on it.`
+                : "Empty: read from the cost schedule's budget for the activity."
+          }
+        />
+        <MoneyField
+          label="Quoted amount ex GST"
+          value={quoted}
+          onChange={setQuoted}
+          required
+        />
+        <MoneyField
+          label="GST on the quote"
+          value={quotedTax}
+          onChange={setQuotedTax}
+          invalid={isBadAmount(quotedTax)}
+          hint="As the quote states. Leave empty if it does not say."
+        />
+        <MoneyField
+          label="Amount paid to date (inc GST)"
+          value={paid}
+          onChange={setPaid}
+          invalid={paidCents === null}
+          hint="Everything paid to the tradie for this so far, as it left the bank."
+        />
+        <TextField
+          label="Last payment date"
+          type="date"
+          value={paidDay}
+          onChange={setPaidDay}
+          required={Boolean(paidCents)}
+          hint={
+            paidCents === 0 && paidDay
+              ? "Enter the amount paid, or clear the date."
+              : "The day the last payment was made."
+          }
+        />
+      </div>
+    </ActionDialog>
+  );
+}
+
 export function EditCommitmentDialog({
   commitment,
   open,
@@ -292,7 +522,11 @@ export function EditCommitmentDialog({
   const [amount, setAmount] = useState("");
   const [tax, setTax] = useState("");
   const [reason, setReason] = useState("");
+  const [estimate, setEstimate] = useState("");
+  const typedEstimate =
+    commitment.estimate?.source === "TYPED" ? commitment.estimate.cents : null;
   useOnOpen(open, () => {
+    setEstimate(centsInput(typedEstimate));
     setDescription(commitment.description);
     setSupplier(commitment.supplierName ?? "");
     setEmail(commitment.supplierEmail ?? "");
@@ -313,6 +547,10 @@ export function EditCommitmentDialog({
       || amountCents !== commitment.baseCents
       || parseCents(tax) !== commitment.baseTaxCents);
   const needsReason = baseChanged && commitment.baseKnown;
+  const estimateInvalid = isBadAmount(estimate);
+  const estimateCents = parseCents(estimate);
+  // Empty goes back to the cost schedule's figure; unchanged sends nothing.
+  const estimateChanged = !estimateInvalid && estimateCents !== typedEstimate;
   return (
     <ActionDialog
       open={open}
@@ -323,16 +561,22 @@ export function EditCommitmentDialog({
           ? commitment.source === "HBCF"
             ? "The HBCF papers print the contract value insured, not the premium, so the premium is entered here against them. A correction keeps the earlier figure in the history."
             : undefined
-          : "A tradie's package is priced by their quote. To change what they are paid, add a change."
+          : "A booked tradie's package is priced by their quote. To change what they are paid, add a change."
       }
       submitLabel="Save"
       wide
-      disabled={(needsReason && !reason.trim()) || amountInvalid || taxInvalid}
+      disabled={
+        (needsReason && !reason.trim())
+        || amountInvalid
+        || taxInvalid
+        || estimateInvalid
+      }
       onSubmit={() =>
         run(
           () =>
             updateCommitmentAction({
               ...ref,
+              ...(estimateChanged ? { estimatedCents: estimateCents } : {}),
               ...(baseChanged
                 ? {
                     base: {
@@ -390,13 +634,28 @@ export function EditCommitmentDialog({
           </>
         ) : null}
         <TextField label="Payment terms" value={terms} onChange={setTerms} />
+        <MoneyField
+          label="Estimated amount ex GST"
+          value={estimate}
+          onChange={setEstimate}
+          invalid={estimateInvalid}
+          hint={
+            estimateInvalid
+              ? "Enter an amount, or leave it empty."
+              : commitment.estimate?.source === "COST_SCHEDULE"
+                ? `Empty: the cost schedule's ${formatCents(commitment.estimate.cents)} for its activities.`
+                : "Empty: read from the cost schedule's budgets for its activities."
+          }
+        />
         {editableBase ? (
           <>
             <MoneyField
               label={
                 commitment.source === "HBCF"
                   ? "Premium ex GST"
-                  : "Amount ex GST"
+                  : commitment.kind === "TRADE"
+                    ? "Quoted amount ex GST"
+                    : "Amount ex GST"
               }
               value={amount}
               onChange={setAmount}
