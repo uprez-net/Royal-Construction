@@ -89,11 +89,11 @@ Two models on AI Gateway, and nothing else:
   secret with its own Gateway credential (`AI_GATEWAY_API_KEY`, else the
   deployment's Vercel OIDC token). Phone audio is 8 kHz μ-law and Live speaks
   it too, so audio passes through untouched. She speaks first.
-- **The call desk is `zai/glm-5.3-flash`.** Live cannot call tools, so after
-  each thing Mili says (and whenever Live delegates) the desk reads the
-  transcript and calls `end_call` or `transfer_to_team` — only after she has
-  said goodbye, or told the caller she is putting them through. Its rules sit
-  with hers in the domain file.
+- **The call desk is `openai/gpt-6-luna-fast`** (`zai/glm-5.3-flash` until
+  2026-12-05). Live cannot call tools, so after each thing Mili says (and
+  whenever Live delegates) the desk reads the transcript and calls `end_call`
+  or `transfer_to_team` — only after she has said goodbye, or told the caller
+  she is putting them through. Its rules sit with hers in the domain file.
 
 How it works: the carrier streams the call's audio over a WebSocket to
 `wss://{origin}/api/comms/voice-agent/{twilio|telnyx}`, a route on this app

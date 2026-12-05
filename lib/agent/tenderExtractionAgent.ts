@@ -5,7 +5,7 @@ import {
   TypeValidationError,
   NoOutputGeneratedError,
 } from "ai";
-import { gateway } from "@/lib/model";
+import { gateway, TEXT_MODEL_ID } from "@/lib/model";
 import { BUILDER_IDENTITY } from "@/lib/domain/identity/builder";
 import { withoutBuilderDetails } from "@/lib/domain/projects/owners";
 import {
@@ -16,6 +16,18 @@ import {
   buildTenderExtractionPrompt,
   TENDER_EXTRACTION_SYSTEM_PROMPT,
 } from "./tender-extraction-prompts";
+
+/**
+ * The longest one chunk's model call may run before it is abandoned.
+ *
+ * Without it a stalled gateway request held its workflow step open until the
+ * function itself was killed, so project creation sat on "Running structured
+ * extraction" for a quarter of an hour and more. A chunk is at most
+ * MODEL_CHUNK_CHAR_LIMIT characters of each document (lib/workflow/project.ts);
+ * on TEXT_MODEL_ID that is well under a minute, so this only ends a call that
+ * has stopped. The step retries a timed-out call once.
+ */
+export const TENDER_EXTRACTION_TIMEOUT_MS = 180_000;
 
 export type TenderExtractionChunkInput = {
   tenderMarkdown: string;
@@ -36,8 +48,8 @@ export async function handleTenderExtractionGeneration(
 ): Promise<TenderExtractionChunkResult> {
   try {
     const { output } = await generateText({
-      model: gateway("zai/glm-5.3-flash"),
-      temperature: 0.015,
+      model: gateway(TEXT_MODEL_ID),
+      timeout: TENDER_EXTRACTION_TIMEOUT_MS,
       system: TENDER_EXTRACTION_SYSTEM_PROMPT,
       output: Output.object({ schema: projectExtractionSchema }),
       prompt: buildTenderExtractionPrompt(input),

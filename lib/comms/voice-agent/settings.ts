@@ -18,11 +18,18 @@ export const VOICE_AGENT_MODEL = "openai/gpt-live-1.1";
 
 /**
  * The call desk (desk.ts): a fast text model on AI Gateway that reads the
- * conversation and calls end_call / transfer_to_team for her. Chosen on
- * 2026-11-12 for being right on every probe transcript, including not
- * transferring before Mili has told the caller, in about a second.
+ * conversation and calls end_call / transfer_to_team for her.
+ *
+ * GPT-6 Luna Fast since 2026-12-05, the model the app's other AI calls use
+ * (TEXT_MODEL_ID in lib/model.ts), so no GLM model is left in use. Probed that
+ * day: right on 21 of 21 transcripts (end, transfer, carry on, and admin
+ * lookups with their arguments), in 0.6 to 1.3 s. It reasons, so the desk's
+ * output cap leaves room for that (DESK_MAX_OUTPUT_TOKENS in desk.ts). Before
+ * it, zai/glm-5.3-flash, chosen on 2026-11-12 for being right on every probe
+ * transcript, including not transferring before Mili has told the caller, in
+ * about a second.
  */
-export const VOICE_AGENT_DESK_MODEL = "zai/glm-5.3-flash";
+export const VOICE_AGENT_DESK_MODEL = "openai/gpt-6-luna-fast";
 
 /**
  * A female voice. "marin" is OpenAI's most natural voice and GPT-Live's

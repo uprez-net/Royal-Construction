@@ -58,7 +58,7 @@ import {
   clearSiteManagers,
 } from "@/lib/store/slices/siteManagersSlice";
 import { fetchJson } from "@/utils/fetch";
-import { buildBlobPath } from "@/utils/formatters";
+import { buildBlobPath, formatFileSize } from "@/utils/formatters";
 import type { AddressSuggestion } from "@/types/data";
 import type { ProjectDocumentBundle } from "@/types/project-flow";
 import {
@@ -84,6 +84,11 @@ import {
 import { ownerRowsToSubmit } from "@/lib/domain/projects/owners";
 import { useWorkflowStream } from "@/context/WorkFlowStatusContext";
 import type { TenderExtractionResult } from "@/lib/workflow/project";
+import {
+  EXTRACTION_PROGRESS,
+  type ExtractionActivity,
+} from "@/lib/projects/extraction-progress";
+import { ExtractionProgressList } from "@/components/projects/extraction-progress-list";
 import {
   emptyExtractionState,
   ExtractionSectionCard,
@@ -112,14 +117,6 @@ type WizardStage =
 
 type UploadKind = "tender" | "contract";
 
-const EXTRACTION_PROGRESS = [
-  "Uploading documents",
-  "Reading tender PDF",
-  "Reading contract PDF",
-  "Running structured extraction",
-  "Preparing review",
-] as const;
-
 export function CreateProjectModal({
   open,
   onOpenChange,
@@ -134,6 +131,14 @@ export function CreateProjectModal({
   const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
   const [stage, setStage] = useState<WizardStage>("selection");
   const [progressStep, setProgressStep] = useState(0);
+  // The upload happens here, before the workflow exists, so its progress
+  // lines are kept here; everything after comes from the run's stream.
+  const [uploadActivity, setUploadActivity] = useState<ExtractionActivity[]>(
+    [],
+  );
+  const [extractionStartedAt, setExtractionStartedAt] = useState<number | null>(
+    null,
+  );
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
   const [extraction, setExtraction] = useState<ProjectExtractionData>(() =>
     emptyExtractionState(),
@@ -178,8 +183,33 @@ export function CreateProjectModal({
       ?? null
     );
   }, [selectedManagerId, siteManagers.items]);
-  const { extractingTender, startListening, stopListening } =
-    useWorkflowStream();
+  const {
+    extractingTender,
+    tenderActivity,
+    error: streamError,
+    startListening,
+    stopListening,
+    reset: resetStream,
+  } = useWorkflowStream();
+
+  // Each extraction attempt's number. An upload from an earlier attempt can
+  // still be running when the operator retries (its sibling failed); its
+  // progress must not land on the retry's rows.
+  const extractionAttemptRef = useRef(0);
+
+  const upsertUploadActivity = (
+    attempt: number,
+    activity: ExtractionActivity,
+  ) => {
+    if (attempt !== extractionAttemptRef.current) return;
+    setUploadActivity((current) => {
+      const index = current.findIndex((entry) => entry.id === activity.id);
+      if (index === -1) return [...current, activity];
+      const next = current.slice();
+      next[index] = activity;
+      return next;
+    });
+  };
 
   /** Field key -> message, for the inline messages under each control. */
   const fieldErrorMap = useMemo(() => {
@@ -374,9 +404,24 @@ export function CreateProjectModal({
     return () => clearTimeout(timeoutId);
   }, [extractingTender]);
 
+  // The stream reconnects on its own when a connection drops; this is the
+  // case where it could not. Without it the modal sat on "Extracting" with
+  // nothing coming, however the run itself ended.
+  useEffect(() => {
+    if (!streamError || stage !== "extracting") return;
+    const timeoutId = setTimeout(() => {
+      setExtractionError(streamError);
+      setStage("error");
+    }, 0);
+    return () => clearTimeout(timeoutId);
+  }, [streamError, stage]);
+
   const resetWizard = () => {
+    extractionAttemptRef.current += 1;
     setStage("selection");
     setProgressStep(0);
+    setUploadActivity([]);
+    setExtractionStartedAt(null);
     setActiveSectionIndex(0);
     setExtraction(emptyExtractionState());
     setExtractionMessage("");
@@ -401,6 +446,7 @@ export function CreateProjectModal({
   const uploadDocument = async (
     queuedFile: QueuedUploadFile,
     kind: UploadKind,
+    attempt: number,
   ) => {
     if (!selectedLeadId) {
       throw new Error("Select a lead before continuing.");
@@ -408,6 +454,21 @@ export function CreateProjectModal({
 
     const controller = new AbortController();
     uploadControllersRef.current[queuedFile.id] = controller;
+
+    const uploadStartedAt = Date.now();
+    const uploadLine = {
+      id: `upload-${kind}`,
+      stage: "Uploading documents" as const,
+      label: `Uploading ${queuedFile.file.name}`,
+    };
+    const sizeStat = formatFileSize(queuedFile.file.size);
+    upsertUploadActivity(attempt, {
+      ...uploadLine,
+      state: "running",
+      startedAt: new Date(uploadStartedAt).toISOString(),
+      detail: kind === "tender" ? "Tender PDF" : "Contract PDF",
+      stats: [sizeStat],
+    });
 
     dispatch(
       registerProjectUpload({
@@ -442,16 +503,32 @@ export function CreateProjectModal({
             }),
           } satisfies ClientPayload),
           abortSignal: controller.signal,
-          onUploadProgress: ({ percentage }) =>
+          onUploadProgress: ({ percentage }) => {
+            upsertUploadActivity(attempt, {
+              ...uploadLine,
+              state: "running",
+              startedAt: new Date(uploadStartedAt).toISOString(),
+              detail: `${Math.round(percentage)}% uploaded`,
+              stats: [sizeStat],
+            });
             dispatch(
               updateProjectUploadProgress({
                 projectId: `lead-${selectedLeadId}`,
                 fileId: queuedFile.id,
                 progress: percentage,
               }),
-            ),
+            );
+          },
         },
       );
+
+      upsertUploadActivity(attempt, {
+        ...uploadLine,
+        state: "done",
+        durationMs: Date.now() - uploadStartedAt,
+        detail: kind === "tender" ? "Tender PDF stored" : "Contract PDF stored",
+        stats: [sizeStat],
+      });
 
       dispatch(
         completeProjectUpload({
@@ -468,6 +545,14 @@ export function CreateProjectModal({
         kind,
       };
     } catch (error) {
+      upsertUploadActivity(attempt, {
+        ...uploadLine,
+        state: "failed",
+        durationMs: Date.now() - uploadStartedAt,
+        detail:
+          error instanceof Error ? error.message : "Failed to upload document",
+        stats: [sizeStat],
+      });
       dispatch(
         failProjectUpload({
           projectId: `lead-${selectedLeadId}`,
@@ -507,11 +592,18 @@ export function CreateProjectModal({
     setExtractionMessage("");
     setFailure(null);
     setProgressStep(0);
+    // A retry starts clean: the failed run's stream and progress lines go
+    // before the new uploads begin, so a failed upload here never shows
+    // beside the last run's events.
+    resetStream();
+    const attempt = ++extractionAttemptRef.current;
+    setUploadActivity([]);
+    setExtractionStartedAt(Date.now());
 
     try {
       const [tenderDocument, contractDocument] = await Promise.all([
-        uploadDocument(tenderQueue.files[0], "tender"),
-        uploadDocument(contractQueue.files[0], "contract"),
+        uploadDocument(tenderQueue.files[0], "tender", attempt),
+        uploadDocument(contractQueue.files[0], "contract", attempt),
       ]);
       setSourceDocuments({
         tender: tenderDocument,
@@ -857,29 +949,16 @@ export function CreateProjectModal({
                   Extracting project data
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  OCR + structured field extraction in progress
+                  OCR + structured field extraction in progress. Open a stage to
+                  see what it has done so far.
                 </p>
               </div>
             </div>
-            <div className="space-y-2">
-              {EXTRACTION_PROGRESS.map((label, index) => (
-                <div
-                  key={label}
-                  className="flex items-center gap-3 rounded-xl border border-border/70 bg-card px-3 py-2"
-                >
-                  <span
-                    className={`inline-flex size-5 items-center justify-center rounded-full text-[11px] font-bold ${index <= progressStep ? "bg-royal-gold-light text-royal-gold-ink-text" : "bg-muted text-muted-foreground"}`}
-                  >
-                    {index < progressStep ? (
-                      <CheckCircle2 className="size-3.5" />
-                    ) : (
-                      index + 1
-                    )}
-                  </span>
-                  <span className="text-sm text-foreground">{label}</span>
-                </div>
-              ))}
-            </div>
+            <ExtractionProgressList
+              progressStep={progressStep}
+              activities={[...uploadActivity, ...tenderActivity]}
+              startedAt={extractionStartedAt}
+            />
           </div>
         ) : null}
 
@@ -901,6 +980,16 @@ export function CreateProjectModal({
               </Button>
               <Button onClick={handleExtract}>Retry extraction</Button>
             </div>
+            {uploadActivity.length + tenderActivity.length > 0 ? (
+              <div className="mt-4 text-foreground">
+                <ExtractionProgressList
+                  progressStep={progressStep}
+                  activities={[...uploadActivity, ...tenderActivity]}
+                  startedAt={null}
+                  running={false}
+                />
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -1062,6 +1151,21 @@ export function CreateProjectModal({
                     {extractionMessage
                       || "Extraction completed. Review any blank fields before submitting."}
                   </p>
+                  {tenderActivity.length > 0 ? (
+                    <details className="mt-3">
+                      <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
+                        What the extraction did
+                      </summary>
+                      <div className="mt-2">
+                        <ExtractionProgressList
+                          progressStep={EXTRACTION_PROGRESS.length}
+                          activities={[...uploadActivity, ...tenderActivity]}
+                          startedAt={null}
+                          running={false}
+                        />
+                      </div>
+                    </details>
+                  ) : null}
                 </div>
               </div>
 

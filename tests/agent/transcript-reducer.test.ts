@@ -33,7 +33,12 @@ const turnId = "turn_1";
 const delegationEvents = [
   stamped({ data: { sequence: 0, turnId }, type: "turn.started" }),
   stamped({
-    data: { modelId: "zai/glm-5.3-flash", sequence: 1, stepIndex: 0, turnId },
+    data: {
+      modelId: "openai/gpt-6-luna-fast",
+      sequence: 1,
+      stepIndex: 0,
+      turnId,
+    },
     type: "step.started",
   }),
   stamped({

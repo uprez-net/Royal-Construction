@@ -18,9 +18,12 @@ function nameKey(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function isBlank(owner: ProjectExtractionOwner): boolean {
+/** An owner row with no name, email, phone or address: nobody. */
+export function isBlankExtractedOwner(owner: ProjectExtractionOwner): boolean {
   return OWNER_FIELDS.every((field) => !owner[field].trim());
 }
+
+const isBlank = isBlankExtractedOwner;
 
 /**
  * The owners so far, with what `next` adds.

@@ -44,6 +44,15 @@ export type DeskMode = {
 /** Long enough for a slow reply, short enough that a hung one is dropped. */
 const DESK_TIMEOUT_MS = 8_000;
 
+/**
+ * The desk's output budget. Its model reasons, and the reasoning counts
+ * against this before the tool call is written (lib/model.ts), so a tight cap
+ * returns no tool call at all — the call never ends, transfers or looks
+ * anything up. A lookup carries arguments (a question to Hermes is up to 400
+ * characters), so this leaves a few hundred tokens beyond the reasoning.
+ */
+const DESK_MAX_OUTPUT_TOKENS = 800;
+
 /** The shape of each lookup's arguments, as the desk model sends them. */
 const LOOKUP_INPUT = z.discriminatedUnion("name", [
   z.object({
@@ -105,7 +114,7 @@ export async function decideCallMove(
   const offered = new Set<string>(lookups.map((lookup) => lookup.name));
   const result = await generateText({
     abortSignal: AbortSignal.timeout(DESK_TIMEOUT_MS),
-    maxOutputTokens: 200,
+    maxOutputTokens: DESK_MAX_OUTPUT_TOKENS,
     messages: [{ content: transcript, role: "user" }],
     model: gateway(VOICE_AGENT_DESK_MODEL),
     providerOptions: {
