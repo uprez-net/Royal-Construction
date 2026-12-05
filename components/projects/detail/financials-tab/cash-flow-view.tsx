@@ -956,6 +956,11 @@ function ReceiptDialog({
             target?.receipt
               ? updateClientReceiptAction({
                   amountCents: cents,
+                  expected: {
+                    amountCents: target.receipt.amountCents,
+                    receivedDay: target.receipt.day,
+                    reference: target.receipt.reference,
+                  },
                   projectId,
                   receiptId: target.receipt.id,
                   receivedDay: day,

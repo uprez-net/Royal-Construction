@@ -37,7 +37,7 @@ import {
 } from "../tradies/billing-rules";
 import { bookingTrade, tradieTrades } from "../tradies/request-rules";
 import { BAS_ROW_KEY, basEvents, type BasSettings } from "./bas";
-import { addDays, dayKey, type DayKey } from "./calendar";
+import { addDays, DEFAULT_TIME_ZONE, dayKey, type DayKey } from "./calendar";
 import { expectedCreditDays } from "./cash-in-schedule";
 import { loadCompanyFinanceForOverview } from "./company-finance";
 import {
@@ -87,7 +87,6 @@ import { resolveStagePrices, stageCommercials } from "./stage-prices";
 // workflow, bookings change from the Tradies tab and Eve, and a stale cash
 // figure is the kind of wrong number nobody notices until it matters.
 
-const DEFAULT_TIME_ZONE = "Australia/Sydney";
 /** The cash row for recorded tradie bills not yet matched to a package. */
 const UNALLOCATED_ROW_KEY = "unallocated-bills";
 const cents = (value: { toString(): string } | null | undefined) =>

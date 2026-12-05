@@ -10,6 +10,9 @@ import { FinancialPeriod } from "@prisma/client";
 
 export type DayKey = string;
 
+/** The business's time zone, for a project whose settings name none. */
+export const DEFAULT_TIME_ZONE = "Australia/Sydney";
+
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
 function formatterFor(timeZone: string): Intl.DateTimeFormat {

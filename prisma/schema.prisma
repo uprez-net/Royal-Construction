@@ -5309,8 +5309,9 @@ model ProjectCommitment {
   supplierName         String?
   supplierEmail        String?
   description          String
-  /// Ex GST. The amount for a MANUAL commitment; for HBCF a correction of the
-  /// amount the claim papers give, with `baseReason`. Null for TRADE.
+  /// Ex GST. The amount for a MANUAL commitment (a hand-entered tradie's
+  /// quote included); for HBCF a correction of the amount the claim papers
+  /// give, with `baseReason`. Null for a booked trade, priced by its bookings.
   baseAmount           Decimal?         @db.Decimal(12, 2)
   baseTax              Decimal?         @db.Decimal(12, 2)
   baseReason           String?
@@ -5323,10 +5324,10 @@ model ProjectCommitment {
   /// Optional reporting split across activities: [{ milestoneId, amount }].
   /// Never moves the value, a bill or a cash date.
   allocations          Json?
-  /// Ex GST. What the offer's cost schedule expected this to cost, typed (or
-  /// taken from the activity's budget) when the commitment was entered. Null:
-  /// read from the budgets of the activities it is on. Never moves the value,
-  /// a bill or a cash date.
+  /// Ex GST. What the offer's cost schedule expected this to cost, when the
+  /// office typed one. Null: read from the budgets of the activities it is
+  /// on, split evenly between the commitments sharing one. Never moves the
+  /// value, a bill or a cash date.
   estimatedAmount      Decimal?         @db.Decimal(12, 2)
   /// The activity a trade commitment entered by hand is for. A booked trade
   /// package takes its activities from its bookings instead.

@@ -116,6 +116,11 @@ function isUniqueViolation(error: unknown): boolean {
  * Correct the amount, the day or the reference of a receipt typed in by
  * hand. Saving the same values again changes nothing and writes no history,
  * so a retried save is harmless.
+ *
+ * `expected` is the receipt as the caller read it. A correction saved since
+ * -- from another tab -- refuses this one as stale rather than write over a
+ * figure nobody re-read. The receipt has no version column; its own values
+ * are the version.
  */
 export async function updateClientReceipt(
   principal: DomainPrincipal,
@@ -126,6 +131,11 @@ export async function updateClientReceipt(
     readonly amountCents: number;
     readonly receivedDay: string;
     readonly reference: string | null;
+    readonly expected: {
+      readonly amountCents: number;
+      readonly receivedDay: string;
+      readonly reference: string | null;
+    };
   },
   db: DomainDb,
 ): Promise<{ readonly projectId: string; readonly changed: boolean }> {
@@ -133,6 +143,11 @@ export async function updateClientReceipt(
   const amountCents = requireCents(input.amountCents, "amount");
   const receivedDate = dayDate(input.receivedDay, "receivedDate");
   const reference = input.reference?.trim() || null;
+  const expectedAmount = decimal(
+    requireCents(input.expected.amountCents, "amount"),
+  );
+  const expectedDate = dayDate(input.expected.receivedDay, "receivedDate");
+  const expectedReference = input.expected.reference?.trim() || null;
   const receipt = await db.clientReceipt.findUnique({
     where: { id: input.receiptId },
   });
@@ -153,6 +168,16 @@ export async function updateClientReceipt(
   ) {
     return { changed: false, projectId: input.projectId };
   }
+  const stale = new DomainStaleVersionError(
+    "This credit was changed since you opened it. Close the dialog to see it as it is now, then correct it again.",
+  );
+  if (
+    !receipt.amount.equals(expectedAmount)
+    || receipt.receivedDate.getTime() !== expectedDate.getTime()
+    || (receipt.reference ?? null) !== expectedReference
+  ) {
+    throw stale;
+  }
   const alreadyRecorded = duplicateReceiptError(reference);
   const twin = await db.clientReceipt.findFirst({
     select: { id: true },
@@ -171,18 +196,20 @@ export async function updateClientReceipt(
   try {
     updated = await db.clientReceipt.updateMany({
       data: { amount, receivedDate, reference },
-      where: { id: receipt.id, voidedAt: null },
+      where: {
+        amount: expectedAmount,
+        id: receipt.id,
+        receivedDate: expectedDate,
+        reference: expectedReference,
+        voidedAt: null,
+      },
     });
   } catch (error) {
     if (isUniqueViolation(error)) throw alreadyRecorded;
     throw error;
   }
-  if (updated.count !== 1) {
-    throw new DomainValidationError(
-      "That receipt was removed. Record the credit again instead.",
-      "receiptId",
-    );
-  }
+  // Removed or corrected between the read and the write.
+  if (updated.count !== 1) throw stale;
   await recordFinancialAudit(
     principal,
     {

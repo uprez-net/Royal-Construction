@@ -32,6 +32,7 @@ import {
   type TradieInvoiceDocument,
 } from "../tradies/invoice-document";
 import { recordFinancialAudit } from "./audit";
+import { DEFAULT_TIME_ZONE, dayKey } from "./calendar";
 import { approvedExCents, proportion } from "./commitment-rules";
 import {
   assertCommitmentVersion,
@@ -359,7 +360,22 @@ export async function createTradieCommitment(
       "amountPaid",
     );
   }
-  if (lastPaidDay) dayDate(lastPaidDay, "lastPaidDate");
+  if (lastPaidDay) {
+    dayDate(lastPaidDay, "lastPaidDate");
+    // Paid to date is money that has left the bank: its last payment is
+    // today at the latest, on the project's calendar.
+    const settings = await db.projectFinancialSettings.findUnique({
+      select: { timeZone: true },
+      where: { projectId: input.projectId },
+    });
+    const today = dayKey(new Date(), settings?.timeZone ?? DEFAULT_TIME_ZONE)!;
+    if (lastPaidDay > today) {
+      throw new DomainValidationError(
+        "The last payment date cannot be after today.",
+        "lastPaidDate",
+      );
+    }
+  }
 
   // One add at a time on a project: a double-clicked Add waits here for the
   // first to commit, then finds it as a duplicate below.
@@ -475,10 +491,14 @@ export async function createTradieCommitment(
 
   if (paidCents > 0 && lastPaidDay) {
     // Split as the quote does: a quote stating GST was paid with GST in the
-    // same proportion; one stating none was paid as it stands.
+    // same proportion; one stating none was paid as it stands. A payment of
+    // a few cents keeps at least one cent ex GST, so the bill has a subtotal.
     const paidTaxCents =
       quotedTaxCents !== null && quotedCents + quotedTaxCents > 0
-        ? proportion(quotedTaxCents, paidCents, quotedCents + quotedTaxCents)
+        ? Math.min(
+            paidCents - 1,
+            proportion(quotedTaxCents, paidCents, quotedCents + quotedTaxCents),
+          )
         : 0;
     const { billId } = await recordCommitmentBill(
       principal,

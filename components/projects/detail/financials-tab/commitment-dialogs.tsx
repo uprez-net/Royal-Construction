@@ -250,7 +250,11 @@ export function CreateCommitmentDialog({
           value={estimate}
           onChange={setEstimate}
           invalid={estimateInvalid}
-          hint="What the offer's cost schedule allowed for it, if known."
+          hint={
+            estimateInvalid
+              ? "Enter an amount, or leave it empty."
+              : "What the offer's cost schedule allowed for it, if known."
+          }
         />
         <MoneyField
           label="Amount ex GST"
@@ -292,7 +296,9 @@ export function CreateCommitmentDialog({
 /**
  * Add a tradie the office has engaged on an activity, outside the app's
  * bookings: stage, then activity, then trade, then the tradie listed under it.
- * The estimate starts at the activity's budget from the cost schedule.
+ * The activity's budget from the cost schedule is shown, not typed in: left
+ * empty, the estimate is read from it, shared evenly with anyone else on the
+ * activity. Only an estimate the office types is stored.
  */
 export function CreateTradieCommitmentDialog({
   open,
@@ -353,11 +359,6 @@ export function CreateTradieCommitmentDialog({
     // One trade named: it is the trade.
     setTrade(chosen?.trades.length === 1 ? chosen.trades[0] : "");
     setTradieId("");
-    // Start the estimate at the cost schedule's budget for the activity,
-    // unless one was typed already.
-    if (chosen && chosen.budgetCents > 0 && !estimate.trim()) {
-      setEstimate(centsInput(chosen.budgetCents));
-    }
   };
   const chooseTrade = (next: string) => {
     setTrade(next);
@@ -457,9 +458,11 @@ export function CreateTradieCommitmentDialog({
           onChange={setEstimate}
           invalid={isBadAmount(estimate)}
           hint={
-            activity && activity.budgetCents > 0
-              ? `The cost schedule gave ${activity.name} ${formatCents(activity.budgetCents)}.`
-              : "From the offer's cost schedule, if known."
+            isBadAmount(estimate)
+              ? "Enter an amount, or leave it empty."
+              : activity && activity.budgetCents > 0
+                ? `Empty: the cost schedule's ${formatCents(activity.budgetCents)} for ${activity.name}, shared with anyone else on it.`
+                : "Empty: read from the cost schedule's budget for the activity."
           }
         />
         <MoneyField

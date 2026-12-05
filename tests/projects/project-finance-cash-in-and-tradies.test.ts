@@ -4,6 +4,7 @@ import { describe, test } from "vitest";
 
 import {
   DomainNotFoundError,
+  DomainStaleVersionError,
   DomainValidationError,
 } from "@/lib/domain/errors";
 import { addMonths } from "@/lib/domain/project-finance/calendar";
@@ -71,6 +72,11 @@ describe("correcting a credit entered by hand", () => {
     reference: null,
     voidedAt: null,
   };
+  const AS_READ = {
+    amountCents: 110_000,
+    receivedDay: "2026-11-02",
+    reference: null,
+  };
 
   test("saving the same amount and day again changes nothing", async () => {
     const recorder = recordingDb({
@@ -82,6 +88,7 @@ describe("correcting a credit entered by hand", () => {
       {
         amountCents: 110_000,
         projectId: PROJECT.id,
+        expected: AS_READ,
         receiptId: "r1",
         receivedDay: "2026-11-02",
         reference: null,
@@ -103,6 +110,7 @@ describe("correcting a credit entered by hand", () => {
       {
         amountCents: 120_000,
         projectId: PROJECT.id,
+        expected: AS_READ,
         receiptId: "r1",
         receivedDay: "2027-02-01",
         reference: "EFT 4471",
@@ -116,6 +124,61 @@ describe("correcting a credit entered by hand", () => {
     );
   });
 
+  test("a correction saved since the dialog opened is refused, not overwritten", async () => {
+    const recorder = recordingDb({
+      "clientReceipt.findUnique": { ...receipt, amount: decimal(1150) },
+      "project.findUnique": PROJECT,
+    });
+    await assert.rejects(
+      updateClientReceipt(
+        adminPrincipal(),
+        {
+          amountCents: 120_000,
+          expected: AS_READ,
+          projectId: PROJECT.id,
+          receiptId: "r1",
+          receivedDay: "2026-11-02",
+          reference: null,
+        },
+        recorder.db,
+      ),
+      DomainStaleVersionError,
+    );
+    assert.deepEqual(recorder.writes(), []);
+  });
+
+  test("a correction landing between the read and the write is refused", async () => {
+    const recorder = recordingDb({
+      "clientReceipt.findFirst": null,
+      "clientReceipt.findUnique": receipt,
+      "clientReceipt.updateMany": { count: 0 },
+      "project.findUnique": PROJECT,
+    });
+    await assert.rejects(
+      updateClientReceipt(
+        adminPrincipal(),
+        {
+          amountCents: 120_000,
+          expected: AS_READ,
+          projectId: PROJECT.id,
+          receiptId: "r1",
+          receivedDay: "2026-11-02",
+          reference: null,
+        },
+        recorder.db,
+      ),
+      DomainStaleVersionError,
+    );
+    const write = recorder.writes()[0].args as { where: object };
+    assert.deepEqual(Object.keys(write.where).sort(), [
+      "amount",
+      "id",
+      "receivedDate",
+      "reference",
+      "voidedAt",
+    ]);
+  });
+
   test("a receipt from another project is not found", async () => {
     const recorder = recordingDb({
       "clientReceipt.findUnique": { ...receipt, projectId: "project-9" },
@@ -127,6 +190,7 @@ describe("correcting a credit entered by hand", () => {
         {
           amountCents: 1,
           projectId: PROJECT.id,
+          expected: AS_READ,
           receiptId: "r1",
           receivedDay: "2026-11-02",
           reference: null,
@@ -167,6 +231,7 @@ describe("adding a tradie to the commitments by hand", () => {
     "milestone.findFirst": ACTIVITY,
     "project.findUnique": PROJECT,
     "projectCommitment.findFirst": null,
+    "projectFinancialSettings.findUnique": null,
     "tradie.findUnique": TRADIE,
     "tradieSchedule.findMany": [],
   };
@@ -226,6 +291,70 @@ describe("adding a tradie to the commitments by hand", () => {
       /day of the last payment/,
     );
     assert.deepEqual(recorder.writes(), []);
+  });
+
+  test("a last payment after today is refused: paid to date has already left the bank", async () => {
+    const recorder = recordingDb(base);
+    await assert.rejects(
+      createTradieCommitment(
+        adminPrincipal(),
+        { ...input, lastPaidDay: "2099-01-01", paidCents: 50_000 },
+        recorder.db,
+      ),
+      /cannot be after today/,
+    );
+    assert.deepEqual(recorder.writes(), []);
+  });
+
+  test("a payment of a few cents keeps a cent ex GST, so the bill can be recorded", async () => {
+    const created = {
+      cancelledAt: null,
+      id: "c-new",
+      kind: "TRADE",
+      projectId: PROJECT.id,
+      source: "MANUAL",
+    };
+    const recorder = recordingDb({
+      ...base,
+      "commitmentBill.create": {
+        id: "b-1",
+        subTotal: decimal(0.01),
+        totalTax: decimal(0.01),
+      },
+      "commitmentBill.findFirst": null,
+      "commitmentBill.findUnique": {
+        amountPaid: decimal(0),
+        id: "b-1",
+        paidAt: null,
+        paymentReference: null,
+        projectId: PROJECT.id,
+        status: "APPROVED",
+        total: decimal(0.02),
+        withheldAmount: decimal(0),
+        withheldTax: decimal(0),
+      },
+      "projectCommitment.create": created,
+      "projectCommitment.findUnique": created,
+    });
+    // A quote of 1c + $1 GST: the proportional share of a 2c payment is 2c.
+    await createTradieCommitment(
+      adminPrincipal(),
+      {
+        ...input,
+        lastPaidDay: "2026-11-20",
+        paidCents: 2,
+        quotedCents: 1,
+        quotedTaxCents: 100,
+      },
+      recorder.db,
+    );
+    const bill = recorder
+      .writes()
+      .find((w) => w.operation === "commitmentBill.create")!.args as {
+      data: Record<string, unknown>;
+    };
+    assert.equal(String(bill.data.subTotal), "0.01");
+    assert.equal(String(bill.data.totalTax), "0.01");
   });
 
   test("the commitment is the quote, the estimate and the activity; what was paid is one paid bill", async () => {
@@ -349,5 +478,12 @@ describe("a tradie entered by hand earns as it is billed", () => {
     assert.equal(figures.paidCents, 550_000);
     assert.equal(figures.leftToBillCents, 500_000);
     assert.ok(!figures.flags.some((f) => f.code === "BILLED_AHEAD"));
+    // A material linked to it does not stand in for the work done.
+    const linked = commitmentFigures({
+      ...input,
+      deliveredMaterialCents: 900_000,
+    });
+    assert.equal(linked.earnedBasis, "BILLED");
+    assert.equal(linked.earnedCents, 500_000);
   });
 });

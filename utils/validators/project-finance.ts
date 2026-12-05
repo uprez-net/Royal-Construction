@@ -334,6 +334,12 @@ export const voidReceiptSchema = z.object({ projectId, reason, receiptId: id });
 
 export const updateReceiptSchema = z.object({
   amountCents: cents,
+  /** The receipt as the dialog read it: a correction since refuses the save. */
+  expected: z.object({
+    amountCents: cents,
+    receivedDay: day,
+    reference: text(120).nullable(),
+  }),
   projectId,
   receiptId: id,
   receivedDay: day,

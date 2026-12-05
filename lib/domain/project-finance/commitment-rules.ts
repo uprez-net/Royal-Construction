@@ -249,7 +249,9 @@ function earnedOf(input: CommitmentInput, billedCents: Cents) {
       ),
     };
   }
-  if (input.deliveredMaterialCents !== null) {
+  // Delivered materials are a supplier order's measure of goods received; a
+  // tradie's work is not, so a linked material never stands in for it.
+  if (input.deliveredMaterialCents !== null && input.kind !== "TRADE") {
     return {
       basis: "DELIVERED_MATERIALS" as const,
       cents: input.deliveredMaterialCents,
