@@ -183,8 +183,13 @@ export function CreateProjectModal({
       ?? null
     );
   }, [selectedManagerId, siteManagers.items]);
-  const { extractingTender, tenderActivity, startListening, stopListening } =
-    useWorkflowStream();
+  const {
+    extractingTender,
+    tenderActivity,
+    error: streamError,
+    startListening,
+    stopListening,
+  } = useWorkflowStream();
 
   const upsertUploadActivity = (activity: ExtractionActivity) =>
     setUploadActivity((current) => {
@@ -387,6 +392,18 @@ export function CreateProjectModal({
 
     return () => clearTimeout(timeoutId);
   }, [extractingTender]);
+
+  // The stream reconnects on its own when a connection drops; this is the
+  // case where it could not. Without it the modal sat on "Extracting" with
+  // nothing coming, however the run itself ended.
+  useEffect(() => {
+    if (!streamError || stage !== "extracting") return;
+    const timeoutId = setTimeout(() => {
+      setExtractionError(streamError);
+      setStage("error");
+    }, 0);
+    return () => clearTimeout(timeoutId);
+  }, [streamError, stage]);
 
   const resetWizard = () => {
     setStage("selection");

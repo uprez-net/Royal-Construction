@@ -6,6 +6,7 @@ import { getUserByClerkIdCached } from "@/lib/data/user";
 import { verifyRunCapability } from "@/lib/workflow/run-capability";
 import { TenderExtractionWorkflowStreamEvent } from "@/lib/workflow/project";
 import { ComplianceChecklistStreamEvent } from "@/types/compliance-workflow";
+import { withHeartbeat } from "@/lib/http/stream-heartbeat";
 
 export const maxDuration = 900; // 15 minutes
 
@@ -76,7 +77,7 @@ export async function GET(
       },
     });
 
-    return new Response(stream.pipeThrough(ndjsonStream), {
+    return new Response(withHeartbeat(stream.pipeThrough(ndjsonStream)), {
       headers: {
         "Content-Type": "application/x-ndjson",
         "Cache-Control": "no-cache, no-transform",
